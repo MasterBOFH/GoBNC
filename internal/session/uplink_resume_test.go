@@ -19,7 +19,7 @@ func resumableSession(t *testing.T, resumable bool) (*Session, *fakeDL) {
 	t.Helper()
 	s := New(store.Network{Name: "n", Nick: "me"}, nil, nil, nil, nil)
 	s.resumableHook = func() bool { return resumable }
-	feed(s,
+	feedNoSeq(s,
 		":srv CAP me ACK :away-notify cap-notify batch draft/resume-0.6",
 		":srv 001 me :Welcome",
 		":srv 005 me PREFIX=(ov)@+ CHANTYPES=# :are supported",
@@ -44,7 +44,7 @@ func resumableSession(t *testing.T, resumable bool) (*Session, *fakeDL) {
 	return s, d
 }
 
-func feed(s *Session, lines ...string) {
+func feedNoSeq(s *Session, lines ...string) {
 	for _, l := range lines {
 		s.HandleLine([]byte(l), 0)
 	}
@@ -86,7 +86,7 @@ func TestResumeHoldsClientsAndRelaysOnlyChanges(t *testing.T) {
 	}
 	d.clearSent()
 
-	feed(s,
+	feedNoSeq(s,
 		":srv CAP me ACK :cap-notify batch draft/resume-0.6",
 		":srv RESUME SUCCESS me",
 		":srv BATCH +r draft/resume-0.6",
@@ -106,7 +106,7 @@ func TestResumeHoldsClientsAndRelaysOnlyChanges(t *testing.T) {
 		t.Fatalf("during the replay got %v, want only CAP DEL away-notify", lines(got))
 	}
 	d.clearSent()
-	feed(s, ":srv BATCH -r")
+	feedNoSeq(s, ":srv BATCH -r")
 	all := lines(d.snapshot())
 	// NAMES lists members in no particular order.
 	for i, l := range all {
@@ -144,7 +144,7 @@ func TestResumeHoldsClientsAndRelaysOnlyChanges(t *testing.T) {
 
 	// Settled: live traffic flows as usual again.
 	d.clearSent()
-	feed(s, ":carol!c@h PRIVMSG #c :hi")
+	feedNoSeq(s, ":carol!c@h PRIVMSG #c :hi")
 	if got := lines(d.snapshot()); len(got) != 1 || !strings.Contains(got[0], "PRIVMSG #c :hi") {
 		t.Fatalf("after the replay got %v", got)
 	}
@@ -157,7 +157,7 @@ func TestResumeFallbackRegistrationKicksHeldClients(t *testing.T) {
 	s, d := resumableSession(t, true)
 	s.HandleDisconnect(errors.New("EOF"))
 	d.clearSent()
-	feed(s, ":srv 001 me :Welcome", ":srv 376 me :End of MOTD")
+	feedNoSeq(s, ":srv 001 me :Welcome", ":srv 376 me :End of MOTD")
 	got := d.snapshot()
 	if len(got) == 0 || got[0].Command != "ERROR" {
 		t.Fatalf("got %v, want ERROR first", lines(got))
@@ -175,7 +175,7 @@ func TestResumeUnheldResumeDoesNotLeakIntoNextHold(t *testing.T) {
 	s, d := resumableSession(t, true)
 	s.Detach(d.ID())
 	s.HandleDisconnect(errors.New("EOF"))
-	feed(s,
+	feedNoSeq(s,
 		":srv CAP me ACK :cap-notify batch draft/resume-0.6",
 		":srv RESUME SUCCESS me",
 		":srv BATCH +r draft/resume-0.6",
@@ -190,7 +190,7 @@ func TestResumeUnheldResumeDoesNotLeakIntoNextHold(t *testing.T) {
 	}
 	s.HandleDisconnect(errors.New("EOF"))
 	d2.clearSent()
-	feed(s, ":srv 001 me :Welcome", ":srv 376 me :End of MOTD")
+	feedNoSeq(s, ":srv 001 me :Welcome", ":srv 376 me :End of MOTD")
 	got := d2.snapshot()
 	if len(got) == 0 || got[0].Command != "ERROR" {
 		t.Fatalf("got %v, want ERROR first", lines(got))
@@ -217,7 +217,7 @@ func TestResumeUnbatchedReplay(t *testing.T) {
 	s, d := resumableSession(t, true)
 	s.HandleDisconnect(errors.New("EOF"))
 	d.clearSent()
-	feed(s,
+	feedNoSeq(s,
 		":srv CAP me ACK :away-notify cap-notify draft/resume-0.6",
 		":srv RESUME SUCCESS me",
 		":srv 001 me :Welcome back",
@@ -234,7 +234,7 @@ func TestResumeUnbatchedReplay(t *testing.T) {
 	if got := d.snapshot(); len(got) != 0 {
 		t.Fatalf("replay relayed: %v", lines(got))
 	}
-	feed(s, ":bob!b@h PRIVMSG #c :back?")
+	feedNoSeq(s, ":bob!b@h PRIVMSG #c :back?")
 	all := lines(d.snapshot())
 	if len(all) != 2 || !strings.Contains(all[0], "Uplink session resumed") || !strings.Contains(all[1], "PRIVMSG #c :back?") {
 		t.Fatalf("got %q, want the resumed notice (nothing changed) then the message", all)
@@ -250,7 +250,7 @@ func TestResumeReplayTimeoutSettles(t *testing.T) {
 	s, d := resumableSession(t, true)
 	s.HandleDisconnect(errors.New("EOF"))
 	d.clearSent()
-	feed(s,
+	feedNoSeq(s,
 		":srv RESUME SUCCESS me",
 		":srv BATCH +r draft/resume-0.6",
 		"@batch=r :srv 001 me :Welcome back",
@@ -276,7 +276,7 @@ func TestResumeNoCapNewForSeenCaps(t *testing.T) {
 	s, d := resumableSession(t, true)
 	s.HandleDisconnect(errors.New("EOF"))
 	d.clearSent()
-	feed(s,
+	feedNoSeq(s,
 		":srv CAP me ACK :away-notify chghost cap-notify batch draft/resume-0.6",
 		":srv RESUME SUCCESS me",
 		":srv BATCH +r draft/resume-0.6",
@@ -293,7 +293,7 @@ func TestResumeNoCapNewForSeenCaps(t *testing.T) {
 		t.Fatalf("CAP lines %q, want only NEW chghost", capLines)
 	}
 	d.clearSent()
-	feed(s, ":srv BATCH -r", ":srv CAP me DEL :chghost", ":srv CAP me NEW :chghost", ":srv CAP me ACK :chghost")
+	feedNoSeq(s, ":srv BATCH -r", ":srv CAP me DEL :chghost", ":srv CAP me NEW :chghost", ":srv CAP me ACK :chghost")
 	news := 0
 	for _, l := range lines(d.snapshot()) {
 		if strings.HasSuffix(l, "NEW :chghost") {

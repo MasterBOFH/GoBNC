@@ -105,6 +105,9 @@ type Session struct {
 	// namesResync: channels whose NAMES reply answers ResyncChannels (a
 	// hydra takeover), by folded name; see hydra_resync.go.
 	namesResync map[string]*namesResync
+	// rosterDone lists channels (folded) whose roster a 366 just confirmed, for the module
+	// state/members event (emitRosterDoneLocked).
+	rosterDone []string
 	// pendingUserHostRefresh mirrors pendingNamesRefresh for
 	// RefreshSelfUserHost — true when SeedFromBlob left self.Host unknown.
 	pendingUserHostRefresh bool

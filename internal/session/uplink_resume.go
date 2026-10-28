@@ -91,9 +91,9 @@ func modeString(m map[byte]bool) string {
 	return string(b)
 }
 
-// snapshotLocked captures what clients currently see, to diff the replay
+// resumeSnapshotLocked captures what clients currently see, to diff the replay
 // against. Caller holds s.mu.
-func (s *Session) snapshotLocked() *resumeSnapshot {
+func (s *Session) resumeSnapshotLocked() *resumeSnapshot {
 	snap := &resumeSnapshot{channels: make(map[string]*chanSnap, len(s.channels))}
 	if s.self != nil {
 		snap.nick = s.self.Nick
@@ -155,7 +155,7 @@ func (s *Session) holdForResumeLocked(resumable bool) bool {
 	for id := range s.downlinks {
 		s.heldResume[id] = true
 	}
-	s.resumeSnap = s.snapshotLocked()
+	s.resumeSnap = s.resumeSnapshotLocked()
 	return true
 }
 
