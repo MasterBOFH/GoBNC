@@ -25,6 +25,7 @@ func (d *ircDownlink) HasCap(n string) bool     { return d.caps[n] }
 func (d *ircDownlink) ClearCap(n string)        {}
 func (d *ircDownlink) HasSeenCap(n string) bool { return true }
 func (d *ircDownlink) MarkSeenCap(n string)     {}
+func (d *ircDownlink) ClearSeenCap(n string)    {}
 func (d *ircDownlink) Close() error             { return nil }
 func (d *ircDownlink) RemoteAddr() string       { return "127.0.0.1" }
 func (d *ircDownlink) Send(m irc.Message) error {
