@@ -74,6 +74,7 @@ func Help() string {
   network reconnect [<name>]
   network disconnect [<name>]
   network handoff [<name>] [<attach-id>]
+  module list|start|stop|restart|reload [<module>]
 (<name> defaults to this connection's network when omitted)`)
 }
 

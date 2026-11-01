@@ -25,6 +25,7 @@ const (
 	CmdStatus           = "STATUS"            // live daemon/network status (OK <json>)
 	CmdHydraHandoff     = "HYDRA_HANDOFF"     // <name> [<attach-id>]: hand the network's hydra primary role to a standby
 	CmdModule           = "MODULE"            // MODULE <command> <args...>: run a module's command (OK <json lines>)
+	CmdModuleCtl        = "MODULECTL"         // MODULECTL <list|start|stop|restart|reload> [name]: manage module processes (OK <json lines>)
 )
 
 // Client sends a single command to a running daemon and returns the reply line.
