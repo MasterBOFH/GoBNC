@@ -1111,6 +1111,7 @@ func (s *Server) StopNetwork(name string) error {
 	if !ok {
 		return fmt.Errorf("network %q not running", name)
 	}
+	s.recordLastNick(sess.Network, sess)
 	if err := s.driver.StopNetworkWithQuit(sess.NetworkID(), s.quitLine(), 5*time.Second); err != nil {
 		return err
 	}
