@@ -68,6 +68,9 @@ type NetworkConfig struct {
 	AltNick      string
 	NickRecovery bool
 	SASL         registration.SASLConfig
+	// UserhostInNames requests userhost-in-names at registration (registration.State's field):
+	// set when a module is granted member_meta.
+	UserhostInNames bool
 
 	Pass     string
 	Username string
@@ -460,6 +463,7 @@ func (d *Driver) RegisterResumedNetwork(id keeper.NetworkID, cfg NetworkConfig) 
 func newRegState(cfg NetworkConfig) registration.State {
 	st := registration.New(cfg.PrimaryNick, cfg.AltNick, cfg.NickRecovery, cfg.SASL)
 	st.Hydra = cfg.HydraStandbys > 0
+	st.UserhostInNames = cfg.UserhostInNames
 	return st
 }
 
