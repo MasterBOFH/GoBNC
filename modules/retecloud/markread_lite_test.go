@@ -21,6 +21,7 @@ func (markReadDownlink) HasCap(n string) bool   { return n == readMarkerCapName 
 func (markReadDownlink) ClearCap(string)        {}
 func (markReadDownlink) HasSeenCap(string) bool { return true }
 func (markReadDownlink) MarkSeenCap(string)     {}
+func (markReadDownlink) ClearSeenCap(string)    {}
 func (markReadDownlink) Send(irc.Message) error { return nil }
 func (markReadDownlink) Close() error           { return nil }
 func (markReadDownlink) RemoteAddr() string     { return "127.0.0.1" }
