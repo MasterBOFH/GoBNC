@@ -36,6 +36,15 @@ var deviceMigrations = []string{
 		updated_at TEXT NOT NULL,
 		PRIMARY KEY(client_id, network_id, target)
 	)`,
+	// A query's earlier names (a peer's NICK renamed it, RenameBuffer): the lines stored under
+	// alias up to up_to_id are the query's own from before the change, for its unread count.
+	`CREATE TABLE IF NOT EXISTS query_aliases (
+		network_id INTEGER NOT NULL REFERENCES networks(id) ON DELETE CASCADE,
+		target TEXT NOT NULL,
+		alias TEXT NOT NULL,
+		up_to_id INTEGER NOT NULL,
+		PRIMARY KEY(network_id, target, alias)
+	)`,
 }
 
 // Device is one known device.

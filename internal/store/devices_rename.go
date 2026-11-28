@@ -77,8 +77,83 @@ func (s *Store) RenameBuffer(ctx context.Context, networkID int64, fromKey, toKe
 			toKey, networkID, fromKey, networkID, toKey); err != nil {
 			return nil, false, err
 		}
+		if err := moveQueryAliases(ctx, tx, networkID, fromKey, toKey); err != nil {
+			return nil, false, err
+		}
 	}
 	return changed, keptOld, tx.Commit()
+}
+
+// moveQueryAliases records, with the read marker's move, that toKey's query was fromKey's: the
+// lines stored under fromKey so far (up to its newest id) are the query's from before the
+// change, and so are fromKey's own earlier names. An alias equal to toKey (a rename back to an
+// earlier name) is dropped: those lines are toKey's own again.
+func moveQueryAliases(ctx context.Context, tx *sql.Tx, networkID int64, fromKey, toKey string) error {
+	var newest sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT MAX(id) FROM messages WHERE network_id=? AND target=?`,
+		networkID, fromKey).Scan(&newest); err != nil {
+		return err
+	}
+	stmts := []struct {
+		q    string
+		args []any
+	}{
+		{`INSERT INTO query_aliases (network_id, target, alias, up_to_id)
+			SELECT network_id, ?, alias, up_to_id FROM query_aliases WHERE network_id=? AND target=?
+			ON CONFLICT(network_id, target, alias) DO UPDATE SET up_to_id=MAX(up_to_id, excluded.up_to_id)`,
+			[]any{toKey, networkID, fromKey}},
+		{`DELETE FROM query_aliases WHERE network_id=? AND target=?`, []any{networkID, fromKey}},
+		{`DELETE FROM query_aliases WHERE network_id=? AND target=? AND alias=?`, []any{networkID, toKey, toKey}},
+	}
+	if newest.Valid && newest.Int64 > 0 {
+		stmts = append(stmts, struct {
+			q    string
+			args []any
+		}{`INSERT INTO query_aliases (network_id, target, alias, up_to_id) VALUES (?, ?, ?, ?)
+			ON CONFLICT(network_id, target, alias) DO UPDATE SET up_to_id=MAX(up_to_id, excluded.up_to_id)`,
+			[]any{networkID, toKey, fromKey, newest.Int64}})
+	}
+	for _, st := range stmts {
+		if _, err := tx.ExecContext(ctx, st.q, st.args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// QueryAlias is one earlier name of a query: the lines stored under Key with an id up to UpToID
+// were the query's before its peer changed nick.
+type QueryAlias struct {
+	Key    string
+	UpToID int64
+}
+
+// AliasFloor is the newest id stored under target while it was another query's earlier name
+// (moveQueryAliases): those lines are that query's, so target's own start above it. 0 when none.
+func (s *Store) AliasFloor(ctx context.Context, networkID int64, target string) (int64, error) {
+	var floor sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `SELECT MAX(up_to_id) FROM query_aliases WHERE network_id=? AND alias=?`,
+		networkID, target).Scan(&floor)
+	return floor.Int64, err
+}
+
+// QueryAliases lists target's earlier names (moveQueryAliases), oldest record first.
+func (s *Store) QueryAliases(ctx context.Context, networkID int64, target string) ([]QueryAlias, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT alias, up_to_id FROM query_aliases WHERE network_id=? AND target=? ORDER BY rowid`,
+		networkID, target)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []QueryAlias
+	for rows.Next() {
+		var a QueryAlias
+		if err := rows.Scan(&a.Key, &a.UpToID); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
 }
 
 // DeviceHoldsBoth reports whether some device has rows for both keys: a peer's nick change then

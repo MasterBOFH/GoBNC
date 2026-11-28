@@ -199,9 +199,24 @@ func handleHistoryActivity(ctx context.Context, c *Conn, params json.RawMessage)
 		if err != nil {
 			return nil, err
 		}
-		a, err := db.BufferActivity(ctx, p.Network, key, marker, floor)
+		own := floor
+		if b.query {
+			// The lines stored under this nick while it was a renamed query's earlier name are
+			// that query's, counted there (withQueryAliases).
+			aliasFloor, err := db.AliasFloor(ctx, p.Network, key)
+			if err != nil {
+				return nil, err
+			}
+			own = max(own, aliasFloor)
+		}
+		a, err := db.BufferActivity(ctx, p.Network, key, marker, own)
 		if err != nil {
 			return nil, err
+		}
+		if b.query {
+			if a, err = withQueryAliases(ctx, db, p.Network, key, marker, floor, a); err != nil {
+				return nil, err
+			}
 		}
 		ba := wire.BufferActivity{Buffer: b.name, Key: key, LastID: a.LastID}
 		if a.LastID != 0 {
@@ -222,6 +237,31 @@ func handleHistoryActivity(ctx context.Context, c *Conn, params json.RawMessage)
 		res.Buffers = append(res.Buffers, ba)
 	}
 	return res, nil
+}
+
+// withQueryAliases adds to a query's activity the unread lines stored under its earlier names
+// (store.QueryAliases: its peer changed nick since), each name's up to the change, read against
+// the query's read marker and close floor; the newest line is the newest of them all.
+func withQueryAliases(ctx context.Context, db *store.Store, network int64, key string, marker time.Time, floor int64, a store.Activity) (store.Activity, error) {
+	aliases, err := db.QueryAliases(ctx, network, key)
+	if err != nil || len(aliases) == 0 {
+		return a, err
+	}
+	for _, alias := range aliases {
+		old, err := db.BufferActivity(ctx, network, alias.Key, marker, floor)
+		if err != nil {
+			return a, err
+		}
+		for _, l := range old.Unread {
+			if l.ID <= alias.UpToID {
+				a.Unread = append(a.Unread, l)
+			}
+		}
+		if a.LastID == 0 && old.LastID != 0 && old.LastID <= alias.UpToID {
+			a.LastID, a.LastTime = old.LastID, old.LastTime
+		}
+	}
+	return a, nil
 }
 
 func sourceNick(src string) string {

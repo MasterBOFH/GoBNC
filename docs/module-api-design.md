@@ -127,7 +127,10 @@ queries as they are (owner ruling): no rename, no `renamed_from`, no `buffer_ren
 (stored lines or a device row), the NICK is also stored under the new nick, and under the old nick
 too when some device keeps both; the line event lists the query under each name it was stored
 under, with that copy's id. When no device kept both, the read marker moves from the old nick to
-the new one (unless the new nick has its own). Our own NICK renames nothing.
+the new one (unless the new nick has its own), and the new nick's query keeps the old nick as an
+earlier name (`query_aliases`), bounded at the newest line stored under it then: the lines before
+the change stay stored under the old nick, and `history.activity` counts them for the query.
+Our own NICK renames nothing.
 
 The rule applies to devices that follow the network (`device_networks.subscribed`), and never
 reopens a buffer closed after the line (a keeper replay of a stored line). Seeding runs once per
@@ -279,7 +282,9 @@ for IRC clients, which the module API cannot name.
   "unread","highlights"}]}` for every buffer the device shows (joined channels + open queries +
   `Server`). `unread` counts PRIVMSG/NOTICE (CTCP ACTION included, other CTCP excluded, our own
   lines excluded, server-sourced lines excluded in `Server` but not in a channel) with `time` after
-  the read marker and `id` above the device's `closed_at_id`.
+  the read marker and `id` above the device's `closed_at_id`. A query's count includes the lines
+  stored under its earlier names up to its peer's nick change (`query_aliases`); a query for a nick
+  that was a renamed query's earlier name counts only its lines after that bound.
   `highlights`: among those, lines in a query, or whose text contains our current nick as a whole
   word under CASEMAPPING (word characters: `A-Za-z0-9_-[]\`^{}|`). A stopped network (no
   Session) is counted from the store with the same rules: its stored channel list stands in for
