@@ -623,3 +623,19 @@ func TestClearNamesTheFoldedBuffer(t *testing.T) {
 		t.Fatalf("clear buffer = %v", c["buffer"])
 	}
 }
+
+// A person's NOTICE to us is a line of their query, pushed as a DM from it like a PRIVMSG; a
+// server's notice to us is not pushed.
+func TestPushUserNoticeIsADM(t *testing.T) {
+	e, relay, _ := newPushEnv(t, "undernet")
+	e.phone(relay, "ios-1", "rrk_1", "undernet")
+
+	mark := relay.count()
+	e.feed("undernet", ":srv.example NOTICE me :server notice for me")
+	relay.none(mark, "message", "a server notice")
+	e.feed("undernet", ":NickServ!s@services. NOTICE me :This nick is registered")
+	c := relay.waitType(mark, "message", 1)[0].content
+	if c["kind"] != "dm" || c["buffer"] != "NickServ" || c["sender"] != "NickServ" || c["text"] != "This nick is registered" {
+		t.Fatalf("notice push = %v, want a DM from the query NickServ", c)
+	}
+}

@@ -112,9 +112,10 @@ a client_line but does not change them).
 Tables `devices`, `device_networks` (the toggle) and `open_buffers` (open/closed per device, with a
 closed-at floor that only rises; `internal/store/devices.go`). When a line is stored under a query,
 `maybeStoreHistory` reopens it on every device where it is not open (a closed row reopens with its
-floor raised to id−1) and emits `buffer_open` reason `message` before the line's own event. As in
-ReteCloud, only a PRIVMSG opens a query (ours included, CTCP ACTION included; notices, other CTCP,
-server lines and `$` masks never). `devices.seed` gives a new device the queries with unread lines;
+floor raised to id−1) and emits `buffer_open` reason `message` before the line's own event. A
+PRIVMSG or a plain NOTICE from or to a person opens a query (ours included, CTCP ACTION included;
+other CTCP requests, CTCP replies, server lines and `$` masks never). `devices.seed` gives a new
+device the queries with unread lines of that kind;
 with `baseline` it first marks read every buffer nobody has read (no read marker), which is what
 `gobnc-retecloud` does on a device's first lite sync.
 
@@ -135,7 +136,7 @@ Our own NICK renames nothing.
 The rule applies to devices that follow the network (`device_networks.subscribed`), and never
 reopens a buffer closed after the line (a keeper replay of a stored line). Seeding runs once per
 device and network (`seeded`). Known limits: the reopen and seeding queries run under `busMu`
-(a transaction per stored query PRIVMSG; seeding reads every query target once), and a
+(a transaction per stored query PRIVMSG or NOTICE; seeding reads every query target once), and a
 buffer_open names the query as that line spelled the nick.
 
 ### Readiness and reload

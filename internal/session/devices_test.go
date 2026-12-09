@@ -52,11 +52,15 @@ func TestDMOpensQueryOnEveryDeviceBeforeItsLine(t *testing.T) {
 	}
 }
 
-func TestNoticeAndCTCPDoNotOpenQueries(t *testing.T) {
+// CTCP requests and replies, server lines, $mask lines and channel lines (STATUSMSG included)
+// open no query; a CTCP ACTION does.
+func TestCTCPAndServerLinesDoNotOpenQueries(t *testing.T) {
 	s, sink := newEnvelopeSession(t)
 	_ = s.store.SetDeviceNetwork(context.Background(), "phone", s.Network.ID, true)
-	feed(s, ":bob!b@h NOTICE me :a notice", ":carol!c@h PRIVMSG me :\x01VERSION\x01",
-		":srv.example PRIVMSG me :from the server", ":peer!p@h PRIVMSG #a :channel line")
+	feed(s, ":carol!c@h PRIVMSG me :\x01VERSION\x01", ":erin!e@h NOTICE me :\x01VERSION Foo 1.0\x01",
+		":srv.example PRIVMSG me :from the server", ":srv.example NOTICE me :server notice",
+		":oper!o@h NOTICE $*.example :global", ":peer!p@h PRIVMSG #a :channel line",
+		":peer!p@h NOTICE #a :channel notice", ":peer!p@h NOTICE @#a :ops notice")
 	for _, ev := range sink.events() {
 		if e, ok := ev.(wire.BufferOpenEvent); ok {
 			t.Fatalf("unexpected buffer_open %+v", e)
@@ -65,6 +69,41 @@ func TestNoticeAndCTCPDoNotOpenQueries(t *testing.T) {
 	feed(s, ":dave!d@h PRIVMSG me :\x01ACTION waves\x01")
 	if opens, _, _ := eventsAround(sink, "dave", "waves"); len(opens) != 1 {
 		t.Fatalf("an ACTION should open the query: %+v", opens)
+	}
+}
+
+// A person's plain NOTICE opens their query on every device, before its line, as a PRIVMSG
+// does: one to us opens the sender's query, our own opens the recipient's.
+func TestNoticeOpensQueryLikeAPrivmsg(t *testing.T) {
+	for _, tc := range []struct{ line, key, display, text string }{
+		{":NickServ!s@services. NOTICE me :This nick is registered", "nickserv", "NickServ", "is registered"},
+		{":me!u@h NOTICE Bob :our notice", "bob", "Bob", "our notice"},
+		{":carol!c@h PRIVMSG me :a message", "carol", "carol", "a message"},
+	} {
+		t.Run(tc.line, func(t *testing.T) {
+			s, sink := newEnvelopeSession(t)
+			ctx := context.Background()
+			_ = s.store.SetDeviceNetwork(ctx, "phone", s.Network.ID, true)
+			_ = s.store.SetDeviceNetwork(ctx, "pad", s.Network.ID, true)
+			feed(s, tc.line)
+			opens, openIdx, lineIdx := eventsAround(sink, tc.key, tc.text)
+			if len(opens) != 2 || opens[0].Reason != wire.OpenMessage || opens[0].Buffer != tc.display {
+				t.Fatalf("buffer_open events = %+v, want %s on each device", opens, tc.display)
+			}
+			for _, i := range openIdx {
+				if lineIdx < 0 || i > lineIdx {
+					t.Fatalf("buffer_open at %d, line at %d: buffer_open must come first", i, lineIdx)
+				}
+			}
+			line := sink.events()[lineIdx].(wire.LineEvent)
+			if len(line.Buffers) != 1 || line.Buffers[0].Key != tc.key || line.Buffers[0].ID <= 0 {
+				t.Fatalf("line buffers = %+v, want the query %s with an id", line.Buffers, tc.key)
+			}
+			rows, err := s.store.ListOpenBuffers(ctx, "phone", s.Network.ID)
+			if err != nil || len(rows) != 1 || rows[0].Target != tc.key || !rows[0].Open {
+				t.Fatalf("phone rows = %+v (err %v), want %s open", rows, err, tc.key)
+			}
+		})
 	}
 }
 
@@ -91,9 +130,12 @@ func TestSeedDeviceOpensQueriesWithUnreadLines(t *testing.T) {
 	}
 }
 
-func TestSeedSkipsStatusmsgMaskAndNoticeOnlyTargets(t *testing.T) {
+// A query whose unread lines are a person's plain notices is seeded as a PRIVMSG's is; one with
+// only CTCP replies, a STATUSMSG or a $mask target is not.
+func TestSeedSkipsStatusmsgMaskAndCTCPReplyTargets(t *testing.T) {
 	s, _ := newEnvelopeSession(t)
 	feed(s, ":op!o@h PRIVMSG @#a :ops only", ":oper!o@h PRIVMSG $*.example :global",
+		":erin!e@h NOTICE me :\x01VERSION Foo 1.0\x01",
 		":NickServ!s@services. NOTICE me :identify", ":Carol!c@h PRIVMSG me :hi")
 	_ = s.store.SetBufferOpen(context.Background(), "fresh", s.Network.ID, "carol", "Carol", true, 0) // a row first
 	seeded, err := s.SeedDevice("fresh", false)
@@ -104,8 +146,8 @@ func TestSeedSkipsStatusmsgMaskAndNoticeOnlyTargets(t *testing.T) {
 	for _, b := range seeded {
 		got[b] = true
 	}
-	if !got["peer"] || got["op"] || got["oper"] || got["NickServ"] || len(seeded) != 2 {
-		t.Fatalf("seeded = %v, want peer and Carol only", seeded)
+	if !got["peer"] || !got["NickServ"] || got["op"] || got["oper"] || got["erin"] || len(seeded) != 3 {
+		t.Fatalf("seeded = %v, want peer, NickServ and Carol only", seeded)
 	}
 }
 
