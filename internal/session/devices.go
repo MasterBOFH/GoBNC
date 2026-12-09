@@ -11,17 +11,27 @@ import (
 )
 
 // opensQuery reports whether msg, stored under a query target, opens that query on every
-// device: a PRIVMSG from or to a user (our own outgoing lines count), CTCP ACTION included,
-// other CTCP requests, server-sourced lines and $mask targets not — matching ReteCloud's rule
-// (notices never open a query).
+// device: a conversation line (opensQueryLine) from or to a user (our own outgoing lines
+// count); server-sourced lines and $mask targets not.
 func opensQuery(msg irc.Message) bool {
-	if msg.Command != "PRIVMSG" || serverSourced(msg) || strings.HasPrefix(msg.Param(0), "$") {
+	if serverSourced(msg) || strings.HasPrefix(msg.Param(0), "$") {
 		return false
 	}
-	if verb, _, ok := parseCTCP(msg.Trailing()); ok && !strings.EqualFold(verb, "ACTION") {
-		return false
+	return opensQueryLine(msg.Command, msg.Trailing())
+}
+
+// opensQueryLine is the command and text half of the rule, shared by the live reopen and the
+// seed: a PRIVMSG (CTCP ACTION included, other CTCP requests not) or a plain NOTICE (not a CTCP
+// reply).
+func opensQueryLine(command, text string) bool {
+	verb, _, ctcp := parseCTCP(text)
+	switch command {
+	case "PRIVMSG":
+		return !ctcp || strings.EqualFold(verb, "ACTION")
+	case "NOTICE":
+		return !ctcp
 	}
-	return true
+	return false
 }
 
 // reopenQueryLocked applies the device rule for a line stored with id under query target: the
@@ -59,8 +69,8 @@ func (s *Session) reopenQueryLocked(msg irc.Message, target string, id int64) {
 }
 
 // SeedDevice gives a device its first open set on this network, once (DeviceSeeded): every
-// query with an unread PRIVMSG from the peer after the shared read marker (not a CTCP request,
-// not server traffic — the live rule's lines) is opened and announced with buffer_open reason
+// query with an unread PRIVMSG or NOTICE from the peer after the shared read marker (the live
+// rule's lines: opensQueryLine, not server traffic) is opened and announced with buffer_open reason
 // "seed". It returns the buffers opened.
 //
 // With baseline, that first seed starts by marking read everything nobody has read: every
@@ -123,10 +133,7 @@ func (s *Session) seedDevice(clientID string, baseline bool) ([]string, []irc.Me
 		// name it shows, which must fold back to the key (A3005).
 		display := ""
 		for _, l := range a.Unread { // newest first
-			if l.Command != "PRIVMSG" || !strings.Contains(l.Source, "!") {
-				continue
-			}
-			if verb, _, ok := parseCTCP(l.Text); ok && !strings.EqualFold(verb, "ACTION") {
+			if !strings.Contains(l.Source, "!") || !opensQueryLine(l.Command, l.Text) {
 				continue
 			}
 			if nick := sourceNickOf(l.Source); s.Fold(nick) == target {

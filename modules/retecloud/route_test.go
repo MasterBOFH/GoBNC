@@ -262,3 +262,38 @@ func TestHighlightFlushesActivityImmediately(t *testing.T) {
 		t.Fatalf("activity = %v", act)
 	}
 }
+
+// A person's NOTICE to us with no query open is handled as their PRIVMSG is: it opens the
+// sender's query on the device (open_buffer, reason "message"), counts there as an unread DM
+// for a connection not subscribed to it, and reaches a connection subscribed to the query live
+// with the query's id.
+func TestUserNoticeOpensQueryLikeAPrivmsg(t *testing.T) {
+	for _, tc := range []struct{ line, nick string }{
+		{":NickServ!s@services. NOTICE me :hi there", "NickServ"},
+		{":carol!c@h PRIVMSG me :hi there", "carol"},
+	} {
+		t.Run(tc.line, func(t *testing.T) {
+			e := newTestEnv(t, "undernet")
+			c := e.syncedClient("ios-1", "undernet")
+			sub := e.syncedClient("ios-2", "undernet", tc.nick)
+			mark, subMark := c.count(), sub.count()
+			e.feed("undernet", tc.line)
+			c.waitFor(mark, 5*time.Second, func(f map[string]any) bool {
+				d, _ := f["data"].(map[string]any)
+				return f["type"] == "open_buffer" && d["buffer"] == tc.nick && d["reason"] == "message"
+			})
+			act := c.waitFor(mark, 5*time.Second, isType("activity"))
+			entry := act["data"].(map[string]any)["buffers"].([]any)[0].(map[string]any)
+			if entry["buffer"] != tc.nick || entry["unread"] != float64(1) || entry["highlights"] != float64(1) {
+				t.Fatalf("activity = %v, want %s with one unread DM", act, tc.nick)
+			}
+			if linesWith(c, mark, "hi there") != 0 {
+				t.Fatal("the query's line reached a connection not subscribed to it")
+			}
+			d := ircLineOf(t, sub, subMark, "hi there")
+			if d["buffer"] != tc.nick || d["id"] == nil || d["id"].(float64) <= 0 {
+				t.Fatalf("subscriber's irc_line = %v, want buffer %s with an id", d, tc.nick)
+			}
+		})
+	}
+}
