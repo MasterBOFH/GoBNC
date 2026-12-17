@@ -200,3 +200,7 @@ make test-race
 make test-integration
 make test-ircd          # parser interop vs major ircds (Docker)
 ```
+
+## How GoBNC is made
+
+GoBNC is designed by people: its architecture (the keeper/brain split), its protocol choices, and what it should and should not do are decided by its maintainers. Much of the code is written with the help of AI coding assistants, working from that design and under review. Every change is held to the same rules whoever writes it: its own test, confirmed to fail without the change, and the full suite (including the race detector) passing before it lands.
