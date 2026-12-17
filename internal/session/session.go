@@ -29,6 +29,9 @@ type Downlink interface {
 	// it was already included in the client's initial CAP LS reply.
 	HasSeenCap(name string) bool
 	MarkSeenCap(name string)
+	// ClearSeenCap forgets a cap advertised earlier, so a later CAP NEW
+	// for it (after a CAP DEL) is announced again.
+	ClearSeenCap(name string)
 	Send(msg irc.Message) error
 	Close() error
 	// RemoteAddr returns the client's peer IP (no port), used only for the
@@ -93,6 +96,9 @@ type Session struct {
 	// doc comment for why the actual uplink write can't happen from
 	// SeedFromBlob itself.
 	pendingNamesRefresh []string
+	// namesResync: channels whose NAMES reply answers ResyncChannels (a
+	// hydra takeover), by folded name; see hydra_resync.go.
+	namesResync map[string]*namesResync
 	// pendingUserHostRefresh mirrors pendingNamesRefresh for
 	// RefreshSelfUserHost — true when SeedFromBlob left self.Host unknown.
 	pendingUserHostRefresh bool
@@ -186,6 +192,21 @@ type Session struct {
 	// heldFlushSent fingerprints recently forwarded by flush; a matching client
 	// re-send after the real 001 is dropped once (see heldFlushSentTTL).
 	heldFlushSent map[ClientID]map[string]time.Time
+	// Uplink resume (uplink_resume.go): resuming while clients are held
+	// across a resumable drop, heldResume those clients, resumeSnap what
+	// they were last shown. resumedThisReg: the registration under way
+	// resumed the session (RESUME SUCCESS). replaying: registered, the
+	// replay not yet settled; resumeBatch its batch reference;
+	// replayTimer settles it if its end never comes. resumableHook
+	// overrides uplinkResumable in tests.
+	resuming       bool
+	heldResume     map[ClientID]bool
+	resumeSnap     *resumeSnapshot
+	resumedThisReg bool
+	replaying      bool
+	resumeBatch    string
+	replayTimer    *time.Timer
+	resumableHook  func() bool
 	// admin handles the in-band BNC IRC command (nil if unset).
 	admin AdminFunc
 	// debugRegistry routes this network's raw traffic / log lines to

@@ -1,11 +1,13 @@
 package server
 
 import (
+	"context"
 	"github.com/MasterBOFH/GoBNC/internal/brain"
 	"github.com/MasterBOFH/GoBNC/internal/config"
 	"github.com/MasterBOFH/GoBNC/internal/keeper"
 	"github.com/MasterBOFH/GoBNC/internal/registration"
 	"github.com/MasterBOFH/GoBNC/internal/store"
+	"strings"
 )
 
 // dialConfigForLocked builds a keeper.DialConfig from a network row — the
@@ -38,6 +40,8 @@ func (s *Server) dialConfigForLocked(n store.Network) keeper.DialConfig {
 		cfg.CertFile = certPath
 		cfg.KeyFile = keyPath
 	}
+	cfg.WebSocket = n.WebSocket
+	cfg.WSPath = n.WSPath
 	return cfg
 }
 
@@ -54,7 +58,16 @@ func (s *Server) networkConfigForLocked(n store.Network) brain.NetworkConfig {
 	globalCert, globalKey := s.cfg.TLSClientCert, s.cfg.TLSClientKey
 	_, _, hasClientCert := config.ResolveTLSClientCert(n.TLSCert, n.TLSKey, globalCert, globalKey)
 
+	// The resume token is not a store.Network field (see
+	// store.SetResumeToken); a read error costs one resume, not the
+	// connection.
+	resumeToken, err := s.store.ResumeToken(context.Background(), n.ID)
+	if err != nil {
+		s.log.Warn("read resume token", "network", n.Name, "err", err)
+	}
+
 	return brain.NetworkConfig{
+		ResumeToken:  resumeToken,
 		PrimaryNick:  n.Nick,
 		AltNick:      n.AltNick,
 		NickRecovery: n.NickRecovery,
@@ -69,6 +82,9 @@ func (s *Server) networkConfigForLocked(n store.Network) brain.NetworkConfig {
 		Username: n.Username,
 		Realname: n.Realname,
 		Name:     n.Name,
+
+		HydraStandbys: n.HydraStandbys,
+		HydraServers:  splitServers(n.HydraServers),
 	}
 }
 
@@ -79,6 +95,17 @@ func channelJoinsFor(chs []store.Channel) []brain.ChannelJoin {
 	out := make([]brain.ChannelJoin, 0, len(chs))
 	for _, ch := range chs {
 		out = append(out, brain.ChannelJoin{Name: ch.Name, Key: ch.Key})
+	}
+	return out
+}
+
+// splitServers splits store.Network.HydraServers (comma-separated).
+func splitServers(v string) []string {
+	var out []string
+	for _, s := range strings.Split(v, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
 	}
 	return out
 }

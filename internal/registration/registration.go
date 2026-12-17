@@ -65,6 +65,7 @@ type Phase int
 const (
 	PhaseCAPNegotiation  Phase = iota
 	PhaseAuthenticating        // CAP ACK'd sasl and we want it; mid AUTHENTICATE exchange
+	PhaseResuming              // RESUME <token> sent, waiting for RESUME SUCCESS or FAIL RESUME (resume.go)
 	PhaseAwaitingWelcome       // CAP END sent (or skipped), waiting for 001..376/422
 	PhaseComplete
 	PhaseFailed
@@ -76,6 +77,8 @@ func (p Phase) String() string {
 		return "cap_negotiation"
 	case PhaseAuthenticating:
 		return "authenticating"
+	case PhaseResuming:
+		return "resuming"
 	case PhaseAwaitingWelcome:
 		return "awaiting_welcome"
 	case PhaseComplete:
@@ -137,6 +140,45 @@ type State struct {
 
 	GotWelcome bool
 	Err        error // set when Phase == PhaseFailed
+
+	// LoggedIn is set once SASL succeeded (900/903): only a session logged
+	// in by CAP END is made a hydra session, so the caller checks it.
+	LoggedIn bool
+
+	// Hydra asks for the hydra capability (see HydraCapNames) when the
+	// server offers it. Set by the caller after New for a network with
+	// hydra enabled; HydraCap reports what was actually ACKed.
+	Hydra bool
+	// Attach, when non-nil, makes this a standby registration (see
+	// NewAttach): HYDRA ATTACH before CAP END, completion on HYDRA
+	// STANDBY rather than end of MOTD, failure on FAIL HYDRA.
+	Attach *HydraAttach
+	// HydraGeneration and HydraAttachID are what HYDRA STANDBY reported
+	// when a standby registration completed.
+	HydraGeneration uint64
+	HydraAttachID   string
+
+	// ResumeTokens are the resume tokens to present with RESUME once the
+	// server ACKs a resume capability (resume.go), best first: normally
+	// one, the session's; a second is a token issued to a connection that
+	// died before it registered, tried after INVALID_TOKEN. Set by the
+	// caller after New; empty means never attempt a resume. A standby
+	// registration (Attach) never resumes.
+	ResumeTokens []string
+	// IssuedToken is the token *this* connection was issued (RESUME
+	// TOKEN), also surfaced as ActionResumeToken. Kept apart from
+	// ResumeTokens: the server issues it before RESUME is sent.
+	IssuedToken string
+	// Resumed is true once the server accepted RESUME (RESUME SUCCESS):
+	// the session being registered is the old one, not a new login.
+	// Copied onto ActionRegistered.
+	Resumed bool
+
+	resumeIdx      int  // ResumeTokens[resumeIdx] is the next to present
+	resumeAttempts int  // RESUME commands sent on this connection
+	resumeRuledOut bool // no resume on this connection any more
+	pendingNickErr error
+	saslTried      bool
 }
 
 // New creates the starting State for a fresh registration attempt.
@@ -222,6 +264,11 @@ const (
 	// ActionFailed: registration cannot complete (nick exhausted, server
 	// ERROR, SASL required but failed). Err has the reason.
 	ActionFailed
+	// ActionResumeToken: the server issued this connection a resume token
+	// (Token). It becomes the session's token once this connection is the
+	// session's (registered, or promoted from standby); until then the
+	// caller keeps it apart from the one it presents.
+	ActionResumeToken
 )
 
 func (k ActionKind) String() string {
@@ -232,6 +279,8 @@ func (k ActionKind) String() string {
 		return "registered"
 	case ActionFailed:
 		return "failed"
+	case ActionResumeToken:
+		return "resume_token"
 	default:
 		return "unknown"
 	}
@@ -240,10 +289,12 @@ func (k ActionKind) String() string {
 // Action is one thing Step wants the caller to do. Exactly the fields
 // relevant to Kind are meaningful; the rest are zero.
 type Action struct {
-	Kind   ActionKind
-	Line   string // ActionSend
-	Err    error  // ActionFailed
-	Replay bool   // copied from the triggering Input; see ActionKind docs
+	Kind    ActionKind
+	Line    string // ActionSend
+	Err     error  // ActionFailed
+	Token   string // ActionResumeToken
+	Resumed bool   // ActionRegistered: the session was resumed (State.Resumed)
+	Replay  bool   // copied from the triggering Input; see ActionKind docs
 }
 
 // Input is one message driving a Step call.
@@ -276,6 +327,19 @@ func Step(s State, in Input) (State, []Action) {
 	case "AUTHENTICATE":
 		return stepAuthenticate(s, in)
 
+	case "RESUME":
+		return stepResume(s, in)
+	case "FAIL":
+		if strings.EqualFold(msg.Param(0), "RESUME") {
+			if s.Phase != PhaseResuming {
+				return s, nil
+			}
+			return stepResumeFail(s, in)
+		}
+		return stepHydra(s, in)
+	case "HYDRA":
+		return stepHydra(s, in)
+
 	case "900":
 		return stepLoggedIn(s, in)
 	case "903", "904", "905", "906", "907": // SASL outcomes
@@ -286,7 +350,7 @@ func Step(s State, in Input) (State, []Action) {
 		if len(msg.Params) > 0 {
 			s.Nick = msg.Params[0]
 		}
-		if s.Phase == PhaseCAPNegotiation {
+		if s.Phase == PhaseCAPNegotiation || s.Phase == PhaseResuming {
 			s.Phase = PhaseAwaitingWelcome
 		}
 		return s, nil
@@ -311,11 +375,13 @@ func Step(s State, in Input) (State, []Action) {
 		return s, nil
 
 	case "376", "422": // end of MOTD / no MOTD
-		if !s.GotWelcome {
-			return s, nil // not actually registered yet; ignore
+		if !s.GotWelcome || s.Attach != nil {
+			// Not actually registered yet; or a standby, which completes
+			// on HYDRA STANDBY instead (the server sends it no MOTD).
+			return s, nil
 		}
 		s.Phase = PhaseComplete
-		return s, []Action{{Kind: ActionRegistered, Replay: in.Replay}}
+		return s, []Action{{Kind: ActionRegistered, Resumed: s.Resumed, Replay: in.Replay}}
 
 	case "432", "433", "437": // erroneous/in-use/unavailable nick
 		return stepNickError(s, in)
@@ -358,11 +424,35 @@ func stepCAP(s State, in Input) (State, []Action) {
 				req = append(req, want)
 			}
 		}
+		if s.Hydra || s.Attach != nil {
+			if name := s.hydraCapToRequest(); name != "" {
+				req = append(req, name)
+			}
+		}
+		// Resume is requested whenever offered, also without a token to
+		// present (and on a standby): negotiating it is what makes the
+		// server issue the token this connection can be resumed with.
+		var pre []Action
+		if name := s.resumeCapToRequest(); name != "" {
+			req = append(req, name)
+		} else {
+			// The full offer is known and has no resume: a nick
+			// collision deferred for a resume (stepNickError) is real.
+			var fatal bool
+			if s, pre, fatal = ruleOutResume(s, in); fatal {
+				return s, pre
+			}
+		}
+		if s.Attach != nil {
+			if err := attachCapsMissing(s); err != nil {
+				return fail(s, in, err)
+			}
+		}
 		if len(req) == 0 {
 			s.Phase = PhaseAwaitingWelcome
-			return s, []Action{{Kind: ActionSend, Line: "CAP END", Replay: in.Replay}}
+			return s, append(pre, capEnd(s, in)...)
 		}
-		return s, []Action{{Kind: ActionSend, Line: "CAP REQ :" + strings.Join(req, " "), Replay: in.Replay}}
+		return s, append(pre, Action{Kind: ActionSend, Line: "CAP REQ :" + strings.Join(req, " "), Replay: in.Replay})
 
 	case "ACK":
 		acked := false
@@ -373,19 +463,54 @@ func stepCAP(s State, in Input) (State, []Action) {
 				acked = true
 			}
 		}
+		if s.Phase != PhaseCAPNegotiation {
+			// A further ACK (a server answering a REQ in pieces) while
+			// SASL or RESUME is under way changes nothing.
+			return s, nil
+		}
 		if s.SASL.Wanted && acked {
+			// SASL first, then RESUME: the spec allows it, and a server
+			// that matches the token against the account requires it.
 			return startSASL(s, in)
 		}
-		s.Phase = PhaseAwaitingWelcome
-		return s, []Action{{Kind: ActionSend, Line: "CAP END", Replay: in.Replay}}
+		if s.Attach != nil {
+			return fail(s, in, fmt.Errorf("hydra attach: server did not ACK sasl"))
+		}
+		return finishNegotiation(s, in)
 
 	case "NAK":
+		if s.Attach != nil {
+			return fail(s, in, fmt.Errorf("hydra attach: server refused capabilities %q", trailing))
+		}
+		// Whatever was refused, there is no resume on this connection.
+		var pre []Action
+		var fatal bool
+		if s, pre, fatal = ruleOutResume(s, in); fatal {
+			return s, pre
+		}
 		s.Phase = PhaseAwaitingWelcome
-		return s, []Action{{Kind: ActionSend, Line: "CAP END", Replay: in.Replay}}
+		return s, append(pre, capEnd(s, in)...)
 
 	default: // NEW, DEL, LIST — not registration-phase concerns
 		return s, nil
 	}
+}
+
+// attachCapsMissing reports why a standby registration cannot proceed with
+// what the server offered: an attach needs the hydra capability,
+// message-tags (deduplication across connections is by msgid),
+// echo-message (a client confirms its own messages by their echo, to resend
+// those a lost primary never delivered) and sasl.
+func attachCapsMissing(s State) error {
+	if s.hydraCapToRequest() == "" {
+		return fmt.Errorf("hydra attach: server does not offer %s", strings.Join(HydraCapNames, " or "))
+	}
+	for _, c := range []string{"message-tags", "echo-message", "sasl"} {
+		if _, ok := s.Offered[c]; !ok {
+			return fmt.Errorf("hydra attach: server does not offer %s", c)
+		}
+	}
+	return nil
 }
 
 // welcomeTail returns params after the target nick (params[0]), or nil if

@@ -9,7 +9,7 @@ make build
 cp gobnc.json.example gobnc.json
 make cert                        # prompts for hostname; or: make cert HOST=bnc.example.com
 ./bin/gobnc auth set-password    # bouncer login password (not NickServ)
-./bin/gobnc network add libera irc.libera.chat 6697 yournick --sasl-user=you --sasl-pass
+./bin/gobnc network add libera irc.libera.chat --nick=yournick --sasl-user=you --sasl-pass
 # CERTFP only: set tls_client_cert in gobnc.json, then reconnect (no --sasl)
 # SASL EXTERNAL: --sasl=true (or --sasl-user=acct) with that cert and no --sasl-pass
 ./bin/gobnc serve -config gobnc.json
@@ -82,23 +82,26 @@ Administer the running bouncer with the CLI or the IRC `BNC` command (`/quote BN
 ./bin/gobnc reload
 ./bin/gobnc die
 ./bin/gobnc network list
-./bin/gobnc network add <name> <host> <port> [nick] \
+./bin/gobnc network add <name> <host|ws://host|wss://host> [port] \
   [--nick=] [--tls=true|false] [--tls-noverify=true|false] \
   [--tls-cert=] [--tls-key=] \
   [--user=] [--realname=] \
   [--sasl=true|false] [--sasl-user=] [--sasl-pass] \
   [--flood-burst=] [--flood-rate=] [--flood-lines=true|false] \
-  [--alt-nick=] [--nick-recovery=true|false]
+  [--alt-nick=] [--nick-recovery=true|false] [--hydra=0-3] [--hydra-servers=host:port,...] \
+  [--websocket=true|false] [--ws-path=]
 ./bin/gobnc network mod <name> \
   [--host=] [--port=] [--nick=] [--tls=true|false] [--tls-noverify=true|false] \
   [--tls-cert=] [--tls-key=] \
   [--user=] [--realname=] \
   [--sasl=true|false] [--sasl-user=] [--sasl-pass] \
   [--flood-burst=] [--flood-rate=] [--flood-lines=true|false] \
-  [--alt-nick=] [--nick-recovery=true|false]
+  [--alt-nick=] [--nick-recovery=true|false] [--hydra=0-3] [--hydra-servers=host:port,...] \
+  [--websocket=true|false] [--ws-path=]
 ./bin/gobnc network delete <name>
 ./bin/gobnc network reconnect <name>
 ./bin/gobnc network disconnect <name>
+./bin/gobnc network handoff <name> [<attach-id>]
 ./bin/gobnc rehash
 ./bin/gobnc stop
 ```
@@ -122,13 +125,17 @@ BNC die
 
 `status` (CLI and `BNC`) prints the release `version`, brain and keeper generations, and `keeper-upgrade none|should|must`. After installing a new `gobnc` binary, run `./bin/gobnc can-upgrade` *before* `reload`: it probes the still-running keeper over IPC without replacing the live attach. `none` means the keeper is current; `should` means it is older but compatible (`reload` is fine; `die` then start to spawn a new keeper, which drops uplinks); `must` means a breaking keeper change — `reload` / attach will refuse, so `die` then start this binary (the brain starts a new keeper). Exit status 2 on `must`.
 
-`reload` (CLI and `BNC`) restarts the brain from the on-disk binary; the keeper holds every uplink. `stop` stops only the brain (keeper stays). `die` (CLI and `BNC`) stops the brain and the keeper (QUIT to every IRC server).
+`reload` (CLI and `BNC`) restarts the brain from the on-disk binary; the keeper holds every uplink. `stop` stops only the brain (keeper stays). `die` (CLI and `BNC`) stops the brain and the keeper (QUIT to every IRC server; BRB instead to one that supports resume, so the next start resumes the session there).
 
-Nick / identity defaults for `network add` when omitted: `default_nick` / `default_username` / `default_realname` / `default_alt_nick` in `gobnc.json`. `--tls-cert=` / `--tls-key=` override the global network client cert (`none` / `-` disables). `--bind-host=` overrides global `bind_host` (`none` / `-` uses the OS default).
+`[port]` defaults by transport when omitted: 6697 (TLS), 6667 (`--tls=false`), 443 (`wss://`), 80 (`ws://`). Nick / identity defaults for `network add` when omitted: `default_nick` / `default_username` / `default_realname` / `default_alt_nick` in `gobnc.json`. `--tls-cert=` / `--tls-key=` override the global network client cert (`none` / `-` disables). `--bind-host=` overrides global `bind_host` (`none` / `-` uses the OS default).
 
-`network mod` updates config without dropping the connection to the IRC server (host/TLS/SASL/cert/bind_host apply on the next reconnect). `network reconnect` forces a reconnect now (or starts the network if it was disconnected). `network disconnect` stops the uplink without deleting the network. `rehash` / `SIGHUP` reloads `gobnc.json` (including global `tls_client_cert`/`tls_client_key`/`bind_host`, `log_level`, `log_file`, `listen_addr`, `allowed_ips`, and `ctcp_ping`/`ctcp_version`/`ctcp_other`) and network rows without dropping existing clients. When `listen_addr` changes, new connections use the new address; already-connected clients stay on the old socket until they disconnect. Restart required for: `db_path`, `control_socket`.
+`network mod` updates config without dropping the connection to the IRC server (host/TLS/SASL/cert/bind_host apply on the next reconnect). `network reconnect` forces a reconnect now, as a new session (it sends QUIT first), or starts the network if it was disconnected. `network disconnect` stops the uplink (with QUIT) without deleting the network. `rehash` / `SIGHUP` reloads `gobnc.json` (including global `tls_client_cert`/`tls_client_key`/`bind_host`, `log_level`, `log_file`, `listen_addr`, `allowed_ips`, and `ctcp_ping`/`ctcp_version`/`ctcp_other`) and network rows without dropping existing clients. When `listen_addr` changes, new connections use the new address; already-connected clients stay on the old socket until they disconnect. Restart required for: `db_path`, `control_socket`.
 
 Outbound flood pacing is per network. `network add` defaults to `--flood-lines=true`, which paces per line the way ircds meter clients — ircu charges each line 2s plus 1s per 120 bytes and stops reading a client that runs 10s ahead, so a stock ircu sustains about one short line every two seconds after a few lines of burst, whatever the byte count. `--flood-burst=` / `--flood-rate=` pace by bytes instead (a burst in bytes, then a sustained rate in bytes/sec); passing either without `--flood-lines` selects byte pacing, since per-line pacing ignores them. `--flood-lines=false` with no byte settings turns pacing off. Networks added before per-line pacing existed keep what they had; switch one with `network mod <name> --flood-lines=true`.
+
+`--hydra=N` (0–3, default 0) keeps N IRCv3 [hydra](docs/hydra.md) standby connections for the network on servers that offer `draft/hydra` (or Undernet's `undernet.org/hydra`): if the IRC server GoBNC is connected to fails, the network moves the session to a standby on another server without anyone seeing a quit, and attached clients only get a `hydra:` notice. Hydra needs SASL (`--sasl=true`). `status` shows each hydra network's generation, primary and standby count; `network handoff` moves the session to a standby on purpose. `--hydra-servers=` puts standbys on the servers you list (`host:port`, or `wss://host[:port][/path]` for a server reached through a WebSocket endpoint) instead of the ones the network advises (`none` clears it). Advised servers are always dialled as plain TLS, also for a WebSocket network.
+
+A `wss://host[/path]` (or `ws://`) host makes the network an IRCv3 WebSocket uplink, for networks behind a reverse proxy or CDN; `--websocket=` and `--ws-path=` set the same explicitly. GoBNC resumes its session on any network that offers IRCv3 resume (`draft/resume-0.6`, or Undernet's `undernet.org/resume`) after a dropped connection, a WebSocket cut by its CDN above all: the network sees no quit, and attached clients stay attached and get only what changed. See [docs/resume.md](docs/resume.md). The bouncer's own listener accepts IRCv3 WebSocket clients on the same TLS port.
 
 `allowed_ips` restricts which source IPs may connect at all — a list of CIDRs or bare IPs, empty (default) means unrestricted. Checked before the TLS handshake, so a rejected IP never gets far enough to do any cryptographic or IRC protocol work; logged at info level with the source IP (`connection refused: ip not allowed`) for wiring into fail2ban or similar.
 

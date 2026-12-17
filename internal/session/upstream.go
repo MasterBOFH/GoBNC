@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"errors"
+	"sort"
 	"strings"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/MasterBOFH/GoBNC/internal/irc"
 	"github.com/MasterBOFH/GoBNC/internal/keeper"
 	gobnclog "github.com/MasterBOFH/GoBNC/internal/log"
+	"github.com/MasterBOFH/GoBNC/internal/registration"
 	"github.com/google/uuid"
 )
 
@@ -79,8 +81,15 @@ func (s *Session) HandleLine(raw []byte, seq uint64) {
 		// HandleRegistered below not need a registration.State parameter
 		// at all: by the time completeRegistration runs, s.isupport/
 		// s.rpl002-4/s.ircd/s.self.UModes are already exactly right.
+		s.noteResumeRegistrationLine(msg)
 		s.applyState(msg)
 		s.HandleRegistrationLine(msg)
+		return
+	}
+	if s.absorbResumeReplay(msg) {
+		return
+	}
+	if s.consumeResyncNames(msg) {
 		return
 	}
 	// Post-registration, HandleMessage applies state itself — and must be
@@ -270,7 +279,36 @@ func (s *Session) completeRegistration() {
 	if nowSASL != "" {
 		nowOffer = append(nowOffer, nowSASL)
 	}
+	// Clients held across a resume: those caps the resumed connection
+	// lacks are withdrawn; a registration that did not resume sends them
+	// away (uplink_resume.go).
+	var heldDels []Downlink
+	capDels := s.resumeCapDelsLocked(nowOffer)
+	if len(capDels) > 0 {
+		for id := range s.heldResume {
+			if d, ok := s.downlinks[id]; ok && d.HasCap("cap-notify") {
+				heldDels = append(heldDels, d)
+			}
+		}
+	}
+	kick := s.startResumeReplayLocked()
 	s.mu.Unlock()
+
+	if len(kick) > 0 {
+		s.log.Info("uplink registered afresh; the held clients' session is gone", "clients", len(kick))
+		errMsg := irc.Message{Command: "ERROR", Params: []string{errResumeFailed.Error()}}
+		for _, d := range kick {
+			_ = d.Send(errMsg)
+			s.Detach(d.ID())
+		}
+	}
+	for _, d := range heldDels {
+		for _, n := range capDels {
+			d.ClearCap(caps.CapName(n))
+			d.ClearSeenCap(caps.CapName(n))
+		}
+		_ = d.Send(irc.Message{Source: ServerName, Command: "CAP", Params: []string{"*", "DEL", strings.Join(capDels, " ")}})
+	}
 
 	s.log.Info("uplink registered", "nick", nick)
 	if added := caps.Diff(prevOffer, nowOffer); len(added) > 0 {
@@ -335,6 +373,15 @@ func (s *Session) handleCAPLine(msg irc.Message, registered bool) {
 		s.mu.Unlock()
 		if len(added) > 0 {
 			s.pushBlob("caps", keeper.BlobModeReplace, s.blobCapsValue())
+		}
+		for _, name := range added {
+			if registration.IsResumeCap(name) {
+				// The keeper's own shutdown says BRB, not QUIT, to a
+				// network holding this key (keeper.BlobKeyResumable), so
+				// the session survives for the next brain+keeper to
+				// resume. Presence is the signal; the value is filler.
+				s.pushBlob(keeper.BlobKeyResumable, keeper.BlobModeReplace, []byte("1"))
+			}
 		}
 		// Bouncer-owned SASL: a CAP ACK granting sasl is exactly what
 		// registration.startSASL waits for before sending AUTHENTICATE
@@ -476,6 +523,11 @@ func (s *Session) handleCAPLine(msg irc.Message, registered bool) {
 		if len(removed) > 0 {
 			s.pushBlob("caps", keeper.BlobModeReplace, s.blobCapsValue())
 		}
+		for _, name := range removed {
+			if registration.IsResumeCap(name) {
+				s.pushBlob(keeper.BlobKeyResumable, keeper.BlobModeDelete, nil)
+			}
+		}
 		// sasl's own DEL notice, if any, falls out of this diff naturally:
 		// refreshSASLOffer recomputes saslOffer from the fields just
 		// cleared above, so a lost sasl offer is already reflected in
@@ -532,14 +584,14 @@ func parseCapList(s string) map[string]string {
 }
 
 // broadcastCapNotify sends CAP NEW/DEL to clients that negotiated cap-notify.
+// NEW is per client: only caps this client hasn't already been shown (in
+// its CAP LS reply or an earlier NEW) are announced — a client held across
+// a resume, or attached across any re-registration, already has the caps
+// the fresh uplink re-ACKs, and from its side nothing changed. DEL forgets
+// the cap as seen so a later NEW for it is announced again.
 func (s *Session) broadcastCapNotify(sub string, names []string) {
 	if len(names) == 0 {
 		return
-	}
-	msg := irc.Message{
-		Source:  ServerName,
-		Command: "CAP",
-		Params:  []string{"*", sub, strings.Join(names, " ")},
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -547,18 +599,33 @@ func (s *Session) broadcastCapNotify(sub string, names []string) {
 		if !d.HasCap("cap-notify") {
 			continue
 		}
-		if sub == "DEL" {
+		send := names
+		switch sub {
+		case "DEL":
 			for _, n := range names {
 				d.ClearCap(caps.CapName(n))
+				d.ClearSeenCap(caps.CapName(n))
 			}
-		} else if sub == "NEW" {
-			// Record as seen so a later attach-time sync (notifyAttachCaps)
-			// does not re-announce it.
+		case "NEW":
+			send = send[:0:0]
 			for _, n := range names {
+				if d.HasSeenCap(caps.CapName(n)) {
+					continue
+				}
+				// Record as seen so a later attach-time sync
+				// (notifyAttachCaps) does not re-announce it.
 				d.MarkSeenCap(caps.CapName(n))
+				send = append(send, n)
+			}
+			if len(send) == 0 {
+				continue
 			}
 		}
-		_ = d.Send(msg)
+		_ = d.Send(irc.Message{
+			Source:  ServerName,
+			Command: "CAP",
+			Params:  []string{"*", sub, strings.Join(send, " ")},
+		})
 	}
 }
 
@@ -582,11 +649,15 @@ func (s *Session) broadcastCapNotify(sub string, names []string) {
 // keep downlinks open, clear ephemeral registration state, and NOTICE the
 // failure so /bnc remains usable.
 func (s *Session) HandleDisconnect(err error) {
-	s.log.Info("uplink down", "err", err)
 	reason := disconnectReason(err)
+	resumable := s.uplinkResumable()
 
 	s.mu.Lock()
 	wasRegistered := s.registered
+	// A resumable session: keep the clients, the redial resumes it
+	// (uplink_resume.go).
+	held := s.holdForResumeLocked(resumable)
+	s.log.Info("uplink down", "err", err, "registered", wasRegistered, "resumable", resumable, "held", held)
 	nickErrLine := s.lastNickErrorLine
 	hadNickErr := s.hasLastNickErrorLine
 	s.lastNickErrorLine = irc.Message{}
@@ -595,10 +666,21 @@ func (s *Session) HandleDisconnect(err error) {
 	for _, d := range s.downlinks {
 		clients = append(clients, d)
 	}
-	if wasRegistered {
+	if wasRegistered && !held {
 		s.downlinks = make(map[ClientID]Downlink)
 		s.awaitingUplink = make(map[ClientID]bool)
 		s.awaitingNick = make(map[ClientID]string)
+	} else if held {
+		// Held clients are not awaiting a registration they would be
+		// shown: the session goes on for them. Clients that attached
+		// during an earlier gap and were never shown a burst still are.
+		awaiting := make(map[ClientID]bool)
+		for id := range s.downlinks {
+			if !s.heldResume[id] {
+				awaiting[id] = true
+			}
+		}
+		s.awaitingUplink = awaiting
 	} else {
 		// Stay attached and keep waiting for the next successful registration.
 		awaiting := make(map[ClientID]bool, len(s.downlinks))
@@ -627,7 +709,7 @@ func (s *Session) HandleDisconnect(err error) {
 	s.pendingJoinKeys = make(map[string]string)
 	s.selfEcho = nil
 	s.selfEchoSeq = 0
-	if wasRegistered {
+	if wasRegistered && !held {
 		s.heldUntilReg = nil
 	}
 	s.heldFlushCancel = nil
@@ -642,6 +724,21 @@ func (s *Session) HandleDisconnect(err error) {
 	s.tracker = NewRequestTracker()
 	s.mu.Unlock()
 
+	if held {
+		for _, d := range clients {
+			// Told once, when the session's connection is lost; a redial
+			// that fails before it registers changes nothing for them.
+			if !wasRegistered || !s.isHeldForResume(d.ID()) {
+				continue
+			}
+			_ = d.Send(s.rewriteFor(d, irc.Message{
+				Source:  ServerName,
+				Command: "NOTICE",
+				Params:  []string{nickOrStar(nick), "Uplink connection lost (" + reason + "); resuming the session..."},
+			}))
+		}
+		return
+	}
 	if wasRegistered {
 		errMsg := irc.Message{Command: "ERROR", Params: []string{reason}}
 		for _, d := range clients {
@@ -903,9 +1000,19 @@ func (s *Session) HandleMessage(msg irc.Message) {
 // for why storing the resolved value rather than the sequence of
 // transitions is the deliberate exception to keeping raw wire bytes).
 func (s *Session) blobCapsValue() []byte {
+	// The uplink's actual enabled set, not caps.Offered (the client-facing
+	// offer), which drops every uplink-only cap. Resume is one: encoded as
+	// the offer, a brain resumed from this blob had no record of it,
+	// judged the next drop not resumable, and sent its clients away.
 	s.mu.RLock()
-	names := caps.Offered(s.upCaps)
+	names := make([]string, 0, len(s.upCaps))
+	for name, on := range s.upCaps {
+		if on {
+			names = append(names, name)
+		}
+	}
 	s.mu.RUnlock()
+	sort.Strings(names)
 	b, _ := json.Marshal(names) // []string; json.Marshal never errors on one
 	return b
 }
@@ -1215,6 +1322,16 @@ func (s *Session) clientAccepts(d Downlink, msg irc.Message) bool {
 		return d.HasCap("chghost")
 	case "ACCOUNT":
 		return d.HasCap("account-notify")
+	case "RESUME", "BRB":
+		// The uplink session's resume protocol (RESUME TOKEN carries the
+		// credential that takes over the whole session): the bouncer's,
+		// never a client's to see.
+		return false
+	case "FAIL":
+		if strings.EqualFold(msg.Param(0), "RESUME") || strings.EqualFold(msg.Param(0), "BRB") {
+			return false
+		}
+		return true
 	case "INVITE":
 		// Traditional INVITE targets us; invite-notify also sends INVITEs for others.
 		if s.isSelfNick(msg.Param(0)) {

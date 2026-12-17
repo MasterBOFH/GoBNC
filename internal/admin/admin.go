@@ -5,6 +5,9 @@ package admin
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/MasterBOFH/GoBNC/internal/store"
@@ -26,6 +29,9 @@ type Runtime interface {
 	Die() error
 	// Status returns a live snapshot. ok=false means the daemon is not running.
 	Status() (st Status, ok bool, err error)
+	// HydraHandoff asks the network to promote a hydra standby (attachID,
+	// or the server's choice when empty) and demote the current primary.
+	HydraHandoff(name, attachID string) error
 }
 
 // Deps are inputs for Run.
@@ -61,12 +67,13 @@ func Help() string {
   die
   reconnect [<name>]
   disconnect [<name>]
-  network add <name> <host> <port> [nick] [--nick=] [--tls=true] [--tls-noverify=true|false] [--tls-cert=] [--tls-key=] [--bind-host=] [--user=] [--realname=] [--sasl=true|false] [--sasl-user=] [--sasl-pass=] [--flood-burst=] [--flood-rate=] [--flood-lines=true|false] [--alt-nick=] [--nick-recovery=true|false]
-  network mod <name> [--host=] [--port=] [--nick=] [--tls=true|false] [--tls-noverify=true|false] [--tls-cert=] [--tls-key=] [--bind-host=] [--user=] [--realname=] [--sasl=true|false] [--sasl-user=] [--sasl-pass=] [--flood-burst=] [--flood-rate=] [--flood-lines=true|false] [--alt-nick=] [--nick-recovery=true|false]
+  network add <name> <host|ws://host|wss://host> [port] [--nick=] [--tls=true] [--tls-noverify=true|false] [--tls-cert=] [--tls-key=] [--bind-host=] [--user=] [--realname=] [--sasl=true|false] [--sasl-user=] [--sasl-pass=] [--flood-burst=] [--flood-rate=] [--flood-lines=true|false] [--alt-nick=] [--nick-recovery=true|false] [--hydra=0-3] [--hydra-servers=host:port,...]
+  network mod <name> [--host=] [--port=] [--nick=] [--tls=true|false] [--tls-noverify=true|false] [--tls-cert=] [--tls-key=] [--bind-host=] [--user=] [--realname=] [--sasl=true|false] [--sasl-user=] [--sasl-pass=] [--flood-burst=] [--flood-rate=] [--flood-lines=true|false] [--alt-nick=] [--nick-recovery=true|false] [--hydra=0-3] [--hydra-servers=host:port,...]
   network list
   network delete <name>
   network reconnect [<name>]
   network disconnect [<name>]
+  network handoff [<name>] [<attach-id>]
 (<name> defaults to this connection's network when omitted)`)
 }
 
@@ -142,6 +149,33 @@ func runReconnect(deps Deps, args []string, usage string) ([]string, error) {
 	return []string{fmt.Sprintf("reconnect requested for %s", name)}, nil
 }
 
+// runHandoff: network handoff [<name>] [<attach-id>]. Without a name the
+// current connection's network is used (BNC); an attach id contains ':'
+// (spec: opaque, but the first implementation's do), so a lone argument
+// with one is taken as the attach id rather than a network name.
+func runHandoff(deps Deps, args []string) ([]string, error) {
+	if deps.Runtime == nil {
+		return nil, fmt.Errorf("runtime not configured")
+	}
+	var name, attach string
+	switch {
+	case len(args) >= 2:
+		name, attach = args[0], args[1]
+	case len(args) == 1 && strings.Contains(args[0], ":") && deps.CurrentNetwork != "":
+		name, attach = deps.CurrentNetwork, args[0]
+	default:
+		n, err := resolveNetworkName(deps, args, "network handoff [<name>] [<attach-id>]")
+		if err != nil {
+			return nil, err
+		}
+		name = n
+	}
+	if err := deps.Runtime.HydraHandoff(name, attach); err != nil {
+		return nil, err
+	}
+	return []string{fmt.Sprintf("hydra handoff requested for %s", name)}, nil
+}
+
 func runDisconnect(deps Deps, args []string, usage string) ([]string, error) {
 	if deps.Runtime == nil {
 		return nil, fmt.Errorf("runtime not configured")
@@ -207,14 +241,16 @@ func runNetwork(ctx context.Context, deps Deps, opts Options, args []string) ([]
 		}
 		lines := make([]string, 0, len(nets))
 		for _, n := range nets {
-			lines = append(lines, fmt.Sprintf("%s\t%s:%d\ttls=%v\ttls_noverify=%v\ttls_cert=%s\tbind_host=%s\tnick=%s\talt_nick=%s\tnick_recovery=%v\tflood_burst=%d\tflood_rate=%g\tflood_lines=%v",
-				n.Name, n.Host, n.Port, n.TLS, n.TLSNoVerify, n.TLSCert, n.BindHost, n.Nick, n.AltNick, n.NickRecovery, n.FloodBurst, n.FloodRate, n.FloodLines))
+			lines = append(lines, fmt.Sprintf("%s\t%s:%d\ttls=%v\ttls_noverify=%v\ttls_cert=%s\tbind_host=%s\twebsocket=%v\tnick=%s\talt_nick=%s\tnick_recovery=%v\tflood_burst=%d\tflood_rate=%g\tflood_lines=%v\thydra=%d\thydra_servers=%s",
+				n.Name, n.Host, n.Port, n.TLS, n.TLSNoVerify, n.TLSCert, n.BindHost, n.WebSocket, n.Nick, n.AltNick, n.NickRecovery, n.FloodBurst, n.FloodRate, n.FloodLines, n.HydraStandbys, n.HydraServers))
 		}
 		return lines, nil
 	case "reconnect":
 		return runReconnect(deps, args[1:], "network reconnect <name>")
 	case "disconnect":
 		return runDisconnect(deps, args[1:], "network disconnect <name>")
+	case "handoff":
+		return runHandoff(deps, args[1:])
 	case "delete":
 		if len(args) < 2 {
 			return nil, fmt.Errorf("usage: network delete <name>")
@@ -243,23 +279,50 @@ func runNetwork(ctx context.Context, deps Deps, opts Options, args []string) ([]
 	}
 }
 
+// defaultPort is the port `network add` uses when none was given — by
+// transport, once the host scheme and flags are known: 6697 for TLS over
+// TCP, 6667 plain TCP, 443 for wss://, 80 for ws://.
+func defaultPort(n store.Network) int {
+	switch {
+	case n.WebSocket && n.TLS:
+		return 443
+	case n.WebSocket:
+		return 80
+	case n.TLS:
+		return 6697
+	default:
+		return 6667
+	}
+}
+
 func networkAdd(ctx context.Context, deps Deps, opts Options, args []string) ([]string, error) {
-	if len(args) < 4 {
-		return nil, fmt.Errorf("usage: network add <name> <host> <port> [nick] [--nick=] [--tls=true] [--tls-noverify=true|false] [--tls-cert=] [--tls-key=] [--bind-host=] [--user=] [--realname=] [--sasl=true|false] [--sasl-user=] [--sasl-pass] [--flood-burst=] [--flood-rate=] [--flood-lines=true|false] [--alt-nick=] [--nick-recovery=true|false]")
+	if len(args) < 3 {
+		return nil, fmt.Errorf("usage: network add <name> <host|ws://host|wss://host> [port] [--nick=] [--tls=true] [--tls-noverify=true|false] [--tls-cert=] [--tls-key=] [--bind-host=] [--user=] [--realname=] [--sasl=true|false] [--sasl-user=] [--sasl-pass] [--flood-burst=] [--flood-rate=] [--flood-lines=true|false] [--alt-nick=] [--nick-recovery=true|false] [--hydra=0-3] [--hydra-servers=host:port,...]")
 	}
 	if deps.Runtime == nil {
 		return nil, fmt.Errorf("runtime not configured")
 	}
 	n := store.Network{
-		Name: args[1], Host: args[2], Nick: deps.Nick, TLS: true, Enabled: true,
+		Name: args[1], Nick: deps.Nick, TLS: true, Enabled: true,
 		Username: deps.Username, Realname: deps.Realname, AltNick: deps.AltNick, NickRecovery: true,
 		FloodLines: true,
 	}
-	fmt.Sscanf(args[3], "%d", &n.Port)
-	i := 4
-	if len(args) > 4 && !strings.HasPrefix(args[4], "-") {
-		n.Nick = args[4]
-		i = 5
+	// args[2] may be a bare host or a ws://host / wss://host[:port][/path]
+	// URL; a scheme sets WebSocket/TLS/WSPath (and port, unless the
+	// positional port below overrides it).
+	store.ApplyHost(&n, args[2])
+	// The port is optional: a bare number after the host. Anything else
+	// there is an error rather than a nick — the nick is --nick= only.
+	// A port of 0 after the flags are read means "default for the
+	// transport" (see defaultPort).
+	i := 3
+	explicitPort := false
+	if len(args) > 3 && !strings.HasPrefix(args[3], "-") {
+		if _, err := fmt.Sscanf(args[3], "%d", &n.Port); err != nil || n.Port <= 0 {
+			return nil, fmt.Errorf("unexpected argument %q: the port is the only positional after the host (set the nick with --nick=)", args[3])
+		}
+		explicitPort = true
+		i = 4
 	}
 	wantSASLPass := false
 	saslFlagSet := false
@@ -286,6 +349,10 @@ func networkAdd(ctx context.Context, deps Deps, opts Options, args []string) ([]
 			n.TLSKey = strings.TrimPrefix(a, "--tls-key=")
 		case strings.HasPrefix(a, "--bind-host="):
 			n.BindHost = strings.TrimPrefix(a, "--bind-host=")
+		case strings.HasPrefix(a, "--websocket="):
+			n.WebSocket = strings.TrimPrefix(a, "--websocket=") != "false"
+		case strings.HasPrefix(a, "--ws-path="):
+			n.WSPath = strings.TrimPrefix(a, "--ws-path=")
 		case strings.HasPrefix(a, "--user="):
 			n.Username = strings.TrimPrefix(a, "--user=")
 		case strings.HasPrefix(a, "--username="):
@@ -318,7 +385,22 @@ func networkAdd(ctx context.Context, deps Deps, opts Options, args []string) ([]
 			n.AltNick = strings.TrimPrefix(a, "--alt-nick=")
 		case strings.HasPrefix(a, "--nick-recovery="):
 			n.NickRecovery = strings.TrimPrefix(a, "--nick-recovery=") != "false"
+		case strings.HasPrefix(a, "--hydra="):
+			v, err := parseHydraStandbys(a)
+			if err != nil {
+				return nil, err
+			}
+			n.HydraStandbys = v
+		case strings.HasPrefix(a, "--hydra-servers="):
+			v, err := parseHydraServers(a)
+			if err != nil {
+				return nil, err
+			}
+			n.HydraServers = v
 		default:
+			if !strings.HasPrefix(a, "-") {
+				return nil, fmt.Errorf("unexpected argument %q: the nick is set with --nick=", a)
+			}
 			return nil, fmt.Errorf("unknown flag %q", a)
 		}
 	}
@@ -327,8 +409,11 @@ func networkAdd(ctx context.Context, deps Deps, opts Options, args []string) ([]
 	if byteFloodSet && !floodLinesSet {
 		n.FloodLines = false
 	}
+	if !explicitPort && n.Port == 0 {
+		n.Port = defaultPort(n)
+	}
 	if n.Nick == "" {
-		return nil, fmt.Errorf("nick required: pass [nick] / --nick=, or set default_nick in gobnc.json")
+		return nil, fmt.Errorf("nick required: pass --nick=, or set default_nick in gobnc.json")
 	}
 	pass, err := resolveSASLPass(opts, wantSASLPass)
 	if err != nil {
@@ -356,7 +441,7 @@ func networkAdd(ctx context.Context, deps Deps, opts Options, args []string) ([]
 
 func networkMod(ctx context.Context, deps Deps, opts Options, args []string) ([]string, error) {
 	if len(args) < 2 {
-		return nil, fmt.Errorf("usage: network mod <name> [--host=] [--port=] [--nick=] [--tls=true|false] [--tls-noverify=true|false] [--tls-cert=] [--tls-key=] [--bind-host=] [--user=] [--realname=] [--sasl=true|false] [--sasl-user=] [--sasl-pass] [--flood-burst=] [--flood-rate=] [--flood-lines=true|false] [--alt-nick=] [--nick-recovery=true|false]")
+		return nil, fmt.Errorf("usage: network mod <name> [--host=] [--port=] [--nick=] [--tls=true|false] [--tls-noverify=true|false] [--tls-cert=] [--tls-key=] [--bind-host=] [--user=] [--realname=] [--sasl=true|false] [--sasl-user=] [--sasl-pass] [--flood-burst=] [--flood-rate=] [--flood-lines=true|false] [--alt-nick=] [--nick-recovery=true|false] [--hydra=0-3] [--hydra-servers=host:port,...]")
 	}
 	if deps.Runtime == nil {
 		return nil, fmt.Errorf("runtime not configured")
@@ -378,7 +463,7 @@ func networkMod(ctx context.Context, deps Deps, opts Options, args []string) ([]
 		}
 		switch {
 		case strings.HasPrefix(a, "--host="):
-			n.Host = strings.TrimPrefix(a, "--host=")
+			store.ApplyHost(&n, strings.TrimPrefix(a, "--host="))
 			changed = true
 		case strings.HasPrefix(a, "--port="):
 			fmt.Sscanf(strings.TrimPrefix(a, "--port="), "%d", &n.Port)
@@ -400,6 +485,12 @@ func networkMod(ctx context.Context, deps Deps, opts Options, args []string) ([]
 			changed = true
 		case strings.HasPrefix(a, "--bind-host="):
 			n.BindHost = strings.TrimPrefix(a, "--bind-host=")
+			changed = true
+		case strings.HasPrefix(a, "--websocket="):
+			n.WebSocket = strings.TrimPrefix(a, "--websocket=") != "false"
+			changed = true
+		case strings.HasPrefix(a, "--ws-path="):
+			n.WSPath = strings.TrimPrefix(a, "--ws-path=")
 			changed = true
 		case strings.HasPrefix(a, "--sasl="):
 			n.SASL = strings.TrimPrefix(a, "--sasl=") != "false"
@@ -441,6 +532,20 @@ func networkMod(ctx context.Context, deps Deps, opts Options, args []string) ([]
 		case strings.HasPrefix(a, "--nick-recovery="):
 			n.NickRecovery = strings.TrimPrefix(a, "--nick-recovery=") != "false"
 			changed = true
+		case strings.HasPrefix(a, "--hydra="):
+			v, err := parseHydraStandbys(a)
+			if err != nil {
+				return nil, err
+			}
+			n.HydraStandbys = v
+			changed = true
+		case strings.HasPrefix(a, "--hydra-servers="):
+			v, err := parseHydraServers(a)
+			if err != nil {
+				return nil, err
+			}
+			n.HydraServers = v
+			changed = true
 		default:
 			return nil, fmt.Errorf("unknown flag %q", a)
 		}
@@ -454,7 +559,7 @@ func networkMod(ctx context.Context, deps Deps, opts Options, args []string) ([]
 		changed = true
 	}
 	if !changed {
-		return nil, fmt.Errorf("network mod: no changes; pass at least one --host/--port/--nick/--tls=/--tls-noverify=/--tls-cert=/--tls-key=/--bind-host=/--sasl=/--user=/--realname=/--sasl-*/--flood-*/--alt-nick=/--nick-recovery=")
+		return nil, fmt.Errorf("network mod: no changes; pass at least one --host/--port/--nick/--tls=/--tls-noverify=/--tls-cert=/--tls-key=/--bind-host=/--sasl=/--user=/--realname=/--sasl-*/--flood-*/--alt-nick=/--nick-recovery=/--hydra=/--hydra-servers=")
 	}
 	if _, err := deps.Store.UpsertNetwork(ctx, n); err != nil {
 		return nil, err
@@ -487,4 +592,51 @@ func resolveSASLPass(opts Options, wantPrompt bool) (string, error) {
 		return "", fmt.Errorf("SASL password required")
 	}
 	return opts.PromptSASL()
+}
+
+// maxHydraStandbys mirrors brain.HydraMaxStandbys (the first hydra
+// implementation's per-session limit) without importing internal/brain.
+const maxHydraStandbys = 3
+
+// parseHydraStandbys parses --hydra=N: how many IRCv3 hydra standby
+// connections to keep for the network, 0 (off) to maxHydraStandbys.
+func parseHydraStandbys(arg string) (int, error) {
+	v, err := strconv.Atoi(strings.TrimPrefix(arg, "--hydra="))
+	if err != nil || v < 0 || v > maxHydraStandbys {
+		return 0, fmt.Errorf("--hydra: want a number of standbys from 0 to %d", maxHydraStandbys)
+	}
+	return v, nil
+}
+
+// parseHydraServers parses --hydra-servers=host:port[,host:port...]: the
+// servers standbys attach to instead of the network's advice. "none" or
+// "-" clears it (back to the advice).
+func parseHydraServers(arg string) (string, error) {
+	v := strings.TrimPrefix(arg, "--hydra-servers=")
+	if v == "" || v == "none" || v == "-" {
+		return "", nil
+	}
+	var out []string
+	for _, srv := range strings.Split(v, ",") {
+		srv = strings.TrimSpace(srv)
+		if strings.Contains(srv, "://") {
+			u, err := url.Parse(srv)
+			if err != nil || !strings.EqualFold(u.Scheme, "wss") || u.Hostname() == "" {
+				return "", fmt.Errorf("--hydra-servers: %q: only wss://host[:port][/path] URLs are allowed (hydra requires TLS)", srv)
+			}
+			if p := u.Port(); p != "" {
+				if pi, perr := strconv.Atoi(p); perr != nil || pi <= 0 || pi > 65535 {
+					return "", fmt.Errorf("--hydra-servers: %q: bad port", srv)
+				}
+			}
+			out = append(out, srv)
+			continue
+		}
+		host, port, err := net.SplitHostPort(srv)
+		if p, perr := strconv.Atoi(port); err != nil || host == "" || perr != nil || p <= 0 || p > 65535 {
+			return "", fmt.Errorf("--hydra-servers: %q is not host:port or a wss:// URL", srv)
+		}
+		out = append(out, srv)
+	}
+	return strings.Join(out, ","), nil
 }

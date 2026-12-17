@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/MasterBOFH/GoBNC/internal/admin"
+	"github.com/MasterBOFH/GoBNC/internal/brain"
+	"github.com/MasterBOFH/GoBNC/internal/keeper"
 	"github.com/MasterBOFH/GoBNC/internal/session"
 	"github.com/MasterBOFH/GoBNC/internal/version"
 )
@@ -70,6 +73,9 @@ func (s *Server) StatusSnapshot(ctx context.Context) (admin.Status, error) {
 				ns.Nick = nick
 			}
 			ns.Clients = sess.DownlinkCount()
+			if s.driver != nil {
+				ns.Hydra = hydraSummary(s.driver, sess.NetworkID())
+			}
 			totalClients += ns.Clients
 		}
 		st.Networks = append(st.Networks, ns)
@@ -101,6 +107,10 @@ func (r serverRuntime) ReloadNetwork(name string) (bool, error) {
 
 func (r serverRuntime) ReconnectNetwork(name string) error {
 	return r.s.ReconnectNetwork(name)
+}
+
+func (r serverRuntime) HydraHandoff(name, attachID string) error {
+	return r.s.HydraHandoff(name, attachID)
 }
 
 func (r serverRuntime) Rehash() error {
@@ -147,4 +157,33 @@ func statusControlReply(s *Server) string {
 		return "ERR " + err.Error()
 	}
 	return "OK " + string(b)
+}
+
+// hydraSummary renders a network's hydra state for status output, or ""
+// when the network has none.
+func hydraSummary(d *brain.Driver, id keeper.NetworkID) string {
+	st, ok := d.HydraStatus(id)
+	if !ok || (st.Configured == 0 && !st.Enabled) {
+		return ""
+	}
+	if !st.Enabled {
+		return fmt.Sprintf("off (standbys wanted=%d)", st.Configured)
+	}
+	standbys := 0
+	primary := "configured-server"
+	for _, sl := range st.Slots {
+		switch sl.Role {
+		case "primary":
+			if sl.Server != "" {
+				primary = sl.Server
+			}
+		case "standby":
+			standbys++
+		}
+	}
+	out := fmt.Sprintf("gen=%d primary=%s standbys=%d/%d", st.Generation, primary, standbys, st.Configured)
+	if st.Awaiting {
+		out += " takeover-pending"
+	}
+	return out
 }

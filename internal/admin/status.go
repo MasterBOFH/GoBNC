@@ -39,6 +39,9 @@ type NetworkStatus struct {
 	Registered bool   `json:"registered"` // uplink welcome received
 	Nick       string `json:"nick"`
 	Clients    int    `json:"clients"`
+	// Hydra summarizes the network's IRCv3 hydra session (empty when hydra
+	// is off), e.g. "gen=2 primary=irc2.example.net:6697 standbys=1/1".
+	Hydra string `json:"hydra,omitempty"`
 }
 
 // FormatStatus renders Status as human-readable lines.
@@ -85,8 +88,12 @@ func FormatStatus(st Status) []string {
 		if nick == "" {
 			nick = n.ConfigNick
 		}
-		lines = append(lines, fmt.Sprintf("network %s %s nick=%s host=%s:%d tls=%v clients=%d",
-			n.Name, state, nick, n.Host, n.Port, n.TLS, n.Clients))
+		line := fmt.Sprintf("network %s %s nick=%s host=%s:%d tls=%v clients=%d",
+			n.Name, state, nick, n.Host, n.Port, n.TLS, n.Clients)
+		if n.Hydra != "" {
+			line += " hydra " + n.Hydra
+		}
+		lines = append(lines, line)
 	}
 	return lines
 }

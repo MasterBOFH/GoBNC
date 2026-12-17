@@ -21,7 +21,8 @@ func IRC(l *slog.Logger, peer, dir, line string) {
 	l.Debug("irc", "peer", peer, "dir", dir, "line", RedactIRC(line))
 }
 
-// RedactIRC masks secrets in PASS / AUTHENTICATE lines for logging.
+// RedactIRC masks secrets in PASS / AUTHENTICATE / HYDRA ATTACH|TOKEN lines
+// for logging.
 // Uses the IRC parser so tagged or prefixed lines are handled correctly.
 func RedactIRC(line string) string {
 	msg, err := irc.Parse(line)
@@ -45,6 +46,32 @@ func RedactIRC(line string) string {
 		}
 		msg.Params = []string{"***"}
 		msg.Raw = redactCommandBody(msg.Source, "AUTHENTICATE", "***")
+		return msg.Wire()
+	case "HYDRA":
+		// IRCv3 hydra attach tokens are bearer credentials the spec says
+		// clients MUST NOT log: HYDRA ATTACH <session> <token> (sent) and
+		// HYDRA TOKEN <generation> <token> (received).
+		if len(msg.Params) < 3 {
+			return line
+		}
+		sub := strings.ToUpper(msg.Params[0])
+		if sub != "ATTACH" && sub != "TOKEN" {
+			return line
+		}
+		msg.Params = []string{sub, msg.Params[1], "***"}
+		msg.Raw = redactCommandBody(msg.Source, "HYDRA", strings.Join(msg.Params, " "))
+		return msg.Wire()
+	case "RESUME":
+		// IRCv3 resume tokens are bearer credentials for the whole session:
+		// RESUME <token> (sent) and RESUME TOKEN <token> (received).
+		if len(msg.Params) == 1 {
+			msg.Params = []string{"***"}
+		} else if len(msg.Params) >= 2 && strings.EqualFold(msg.Params[0], "TOKEN") {
+			msg.Params = []string{msg.Params[0], "***"}
+		} else {
+			return line
+		}
+		msg.Raw = redactCommandBody(msg.Source, "RESUME", strings.Join(msg.Params, " "))
 		return msg.Wire()
 	default:
 		return line
@@ -70,6 +97,17 @@ func redactIRCFallback(line string) string {
 	}
 	if strings.HasPrefix(upper, "AUTHENTICATE ") && !strings.EqualFold(strings.TrimSpace(line[13:]), "+") {
 		return "AUTHENTICATE ***"
+	}
+	if strings.HasPrefix(upper, "HYDRA ATTACH ") || strings.HasPrefix(upper, "HYDRA TOKEN ") {
+		return line[:12] + " ***"
+	}
+	if i := strings.Index(upper, "RESUME "); i >= 0 {
+		if strings.HasPrefix(upper[i:], "RESUME TOKEN ") {
+			return line[:i+12] + " ***"
+		}
+		if !strings.HasPrefix(upper[i:], "RESUME SUCCESS") {
+			return line[:i+6] + " ***"
+		}
 	}
 	return line
 }

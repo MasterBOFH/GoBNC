@@ -46,7 +46,7 @@ func TestStepPostAuthsAfterCapNewSASL(t *testing.T) {
 		t.Fatalf("phase must stay complete during re-auth, got %v", s.Phase)
 	}
 	s, acts = stepPost(t, s, "AUTHENTICATE +")
-	want := "AUTHENTICATE " + base64.StdEncoding.EncodeToString([]byte("\x00acct\x00secret"))
+	want := "AUTHENTICATE " + base64.StdEncoding.EncodeToString([]byte("acct\x00acct\x00secret"))
 	if got := lastSendLine(t, acts); got != want {
 		t.Fatalf("payload: %q want %q", got, want)
 	}

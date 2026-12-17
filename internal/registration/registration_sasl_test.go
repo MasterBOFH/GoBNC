@@ -77,7 +77,7 @@ func TestSASLPlainHappyPath(t *testing.T) {
 	}
 
 	s, acts = step(t, s, "AUTHENTICATE +")
-	want := base64.StdEncoding.EncodeToString([]byte("\x00alice\x00hunter2"))
+	want := base64.StdEncoding.EncodeToString([]byte("alice\x00alice\x00hunter2"))
 	if got := lastSendLine(t, acts); got != "AUTHENTICATE "+want {
 		t.Fatalf("got %q, want the base64 PLAIN payload", got)
 	}

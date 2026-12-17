@@ -79,7 +79,22 @@ const BrainVersion = 1
 // keeper behavior or the keeper↔brain protocol surface, including additive
 // JSON fields. Leave MinKeeperVersion behind on a non-breaking change so
 // an already-running older keeper still accepts this brain.
-const KeeperVersion = 1
+//
+// Generation 2: Manager.QuitCloseAll sends BRB instead of QUIT to a network
+// the brain marked resumable (keeper.BlobKeyResumable).
+// Generation 3: the keeper can dial an IRCv3 WebSocket uplink
+// (DialConfig.WebSocket, internal/wsconn). Additive JSON field, so
+// MinKeeperVersion stays 1 — but a network configured for WebSocket
+// genuinely requires a gen-3 keeper: an older one ignores the field and
+// dials a plain stream, so the brain must gate a WebSocket dial on
+// WSMinKeeperVersion rather than let it connect wrongly.
+const KeeperVersion = 3
+
+// WSMinKeeperVersion is the keeper generation that can dial a WebSocket
+// uplink. Unlike MinKeeperVersion (which gates the whole attach), this is
+// a per-network capability check the brain applies only to a network
+// configured for WebSocket — see internal/server's dial path.
+const WSMinKeeperVersion = 3
 
 // MinKeeperVersion is the oldest keeper generation this brain will attach
 // to. Bump it (typically to equal KeeperVersion) on a breaking keeper

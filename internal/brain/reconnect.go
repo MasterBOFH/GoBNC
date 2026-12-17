@@ -37,6 +37,21 @@ func WithBackoff(min, max time.Duration) DriverOption {
 // internal/server.ReconnectNetwork's existing "start if not running"
 // behavior for a network the caller previously stopped.
 func (d *Driver) StopNetwork(id keeper.NetworkID) error {
+	return d.stopNetwork(id, "", 0)
+}
+
+// StopNetworkWithQuit is StopNetwork for an operator's disconnect: the
+// session is ended with quitLine and its resume token dropped, instead of
+// a bare close that a server supporting resume would hold the session
+// across (see ReconnectWithQuit).
+func (d *Driver) StopNetworkWithQuit(id keeper.NetworkID, quitLine string, timeout time.Duration) error {
+	if quitLine == "" {
+		quitLine = "QUIT"
+	}
+	return d.stopNetwork(id, quitLine, timeout)
+}
+
+func (d *Driver) stopNetwork(id keeper.NetworkID, quitLine string, timeout time.Duration) error {
 	d.stopNickRecovery(id)
 	d.stopKeepalive(id)
 	d.reconnMu.Lock()
@@ -46,7 +61,14 @@ func (d *Driver) StopNetwork(id keeper.NetworkID) error {
 		delete(d.reconnectTimers, id)
 	}
 	d.reconnMu.Unlock()
-	return d.client.SendClose(id)
+	// Standbys first: closing the primary alone would make the network
+	// promote one of them and keep the session alive.
+	d.hydraReset(id, true)
+	if quitLine != "" {
+		d.ClearResume(id)
+		return d.client.SendQuitClose(d.wire(id), quitLine, timeout)
+	}
+	return d.client.SendClose(d.wire(id))
 }
 
 // armReconnect schedules a redial of id after its current backoff, using
@@ -76,7 +98,7 @@ func (d *Driver) armReconnect(id keeper.NetworkID) {
 func (d *Driver) armReconnectForEpoch(id keeper.NetworkID, epoch uint64) {
 	d.mu.Lock()
 	cfg, ok := d.dialConfigs[id]
-	netCfg, tracked := d.configs[id]
+	_, tracked := d.configs[id]
 	superseded := d.epochs[id] != epoch
 	d.mu.Unlock()
 	if !ok || superseded {
@@ -116,16 +138,60 @@ func (d *Driver) armReconnectForEpoch(id keeper.NetworkID, epoch uint64) {
 		// Reconnect's own resetStateLocked call performs, just reached
 		// from the auto-redial path instead of a caller-driven one.
 		d.mu.Lock()
-		if d.epochs[id] != epoch {
-			d.mu.Unlock()
+		superseded := d.epochs[id] != epoch
+		d.mu.Unlock()
+		if superseded {
 			return // superseded since arming; see armReconnectForEpoch
 		}
+		//
+		// Deferred to the dial's success (applyPendingReset, from Run's
+		// DialResult handling) rather than done here, before SendDial:
+		// this timer can fire for a network whose uplink is actually
+		// live — a late failure result for a dial attempt that a newer,
+		// successful dial had already superseded arms it — and the
+		// keeper then refuses the dial with ErrAlreadyConnected. Resetting
+		// first would wipe the live connection's registered State (and,
+		// via resetStateLocked, stop its keepalive and nick-recovery
+		// loops) for nothing. Run handles DialResult and the new
+		// connection's lines on the same goroutine, in order, so a reset
+		// on DialResult.OK still lands before any line of the new
+		// connection reaches Step.
 		if tracked {
-			d.resetStateLocked(id, netCfg)
+			d.reconnMu.Lock()
+			d.resetOnDial[id] = true
+			d.reconnMu.Unlock()
 		}
-		d.mu.Unlock()
-		_ = d.client.SendDial(id, cfg, 0) // best-effort; a failure surfaces as another DialResult, re-arming
+		// With hydra, rotate through the last advice when the configured
+		// server keeps failing (see hydraReconnectConfig).
+		_ = d.client.SendDial(d.wire(id), d.hydraReconnectConfig(id, cfg), 0) // best-effort; a failure surfaces as another DialResult, re-arming
 	})
+	d.reconnMu.Unlock()
+}
+
+// applyPendingReset performs the registration.State reset an auto-redial
+// deferred (see armReconnect) now that the dial it was for has succeeded.
+// A no-op for a dial that wasn't an auto-redial (Dial and Reconnect reset
+// — or don't — on their own terms; see clearStopped).
+func (d *Driver) applyPendingReset(id keeper.NetworkID) {
+	d.reconnMu.Lock()
+	pending := d.resetOnDial[id]
+	delete(d.resetOnDial, id)
+	d.reconnMu.Unlock()
+	if !pending {
+		return
+	}
+	d.mu.Lock()
+	if netCfg, tracked := d.configs[id]; tracked {
+		d.resetStateLocked(id, netCfg)
+	}
+	d.mu.Unlock()
+}
+
+// clearPendingReset drops a deferred auto-redial reset whose dial did not
+// succeed, so it can't leak onto an unrelated later successful dial.
+func (d *Driver) clearPendingReset(id keeper.NetworkID) {
+	d.reconnMu.Lock()
+	delete(d.resetOnDial, id)
 	d.reconnMu.Unlock()
 }
 
@@ -153,6 +219,10 @@ func (d *Driver) resetBackoff(id keeper.NetworkID) {
 func (d *Driver) clearStopped(id keeper.NetworkID) {
 	d.reconnMu.Lock()
 	delete(d.stopped, id)
+	// An explicit Dial/Reconnect supersedes any auto-redial in flight;
+	// Reconnect has already reset the State itself, and a plain Dial is a
+	// caller-driven fresh start that never wanted the auto path's reset.
+	delete(d.resetOnDial, id)
 	if t, ok := d.reconnectTimers[id]; ok {
 		t.Stop()
 		delete(d.reconnectTimers, id)

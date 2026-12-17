@@ -44,6 +44,7 @@ type scramConversation interface {
 // unhandled-command default, since a real SASL exchange always includes
 // it and Step should recognize it as expected traffic.
 func stepLoggedIn(s State, in Input) (State, []Action) {
+	s.LoggedIn = true
 	return s, nil
 }
 
@@ -70,7 +71,9 @@ func stepSASLOutcome(s State, in Input) (State, []Action) {
 		// outage (901) already left it, which nothing tears down either.
 		return s, nil
 	}
-	if failed && s.SASL.Required {
+	if !failed {
+		s.LoggedIn = true
+	} else if s.SASL.Required {
 		s.Phase = PhaseFailed
 		s.Err = refused
 		if s.Err == nil {
@@ -78,8 +81,7 @@ func stepSASLOutcome(s State, in Input) (State, []Action) {
 		}
 		return s, []Action{{Kind: ActionFailed, Err: s.Err, Replay: in.Replay}}
 	}
-	s.Phase = PhaseAwaitingWelcome
-	return s, []Action{{Kind: ActionSend, Line: "CAP END", Replay: in.Replay}}
+	return finishNegotiation(s, in)
 }
 
 // saslSuccessRefused returns why a success numeric (903, or 907 "already
@@ -131,9 +133,9 @@ func startSASL(s State, in Input) (State, []Action) {
 			s.Err = fmt.Errorf("SASL: no supported mechanism in %q", s.Offered["sasl"])
 			return s, []Action{{Kind: ActionFailed, Err: s.Err, Replay: in.Replay}}
 		}
-		s.Phase = PhaseAwaitingWelcome
-		return s, []Action{{Kind: ActionSend, Line: "CAP END", Replay: in.Replay}}
+		return finishNegotiation(s, in)
 	}
+	s.saslTried = true
 	s.Phase = PhaseAuthenticating
 	s = beginSASL(s, mech)
 	return s, []Action{{Kind: ActionSend, Line: "AUTHENTICATE " + mech, Replay: in.Replay}}
@@ -215,7 +217,10 @@ func stepAuthenticate(s State, in Input) (State, []Action) {
 		if s.SASL.User == "" || s.SASL.Pass == "" {
 			return abortSASL(s, in, fmt.Errorf("SASL PLAIN: missing username/password"))
 		}
-		payload := "\x00" + s.SASL.User + "\x00" + s.SASL.Pass
+		// authzid = authcid, not empty: RFC 4616 allows either, but some
+		// services (GNUWorld, ircu3's policy service) refuse an empty
+		// authzid, and user\0user\0pass is what most clients send.
+		payload := s.SASL.User + "\x00" + s.SASL.User + "\x00" + s.SASL.Pass
 		return sendAuthenticate(s, in, base64.StdEncoding.EncodeToString([]byte(payload)))
 
 	case "EXTERNAL":
@@ -293,8 +298,8 @@ func abortSASL(s State, in Input, err error) (State, []Action) {
 		s.Err = err
 		return s, append(actions, Action{Kind: ActionFailed, Err: err, Replay: in.Replay})
 	}
-	s.Phase = PhaseAwaitingWelcome
-	return s, append(actions, Action{Kind: ActionSend, Line: "CAP END", Replay: in.Replay})
+	s, rest := finishNegotiation(s, in)
+	return s, append(actions, rest...)
 }
 
 // sendAuthenticate chunks a base64 payload into <=400-byte AUTHENTICATE

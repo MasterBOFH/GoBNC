@@ -254,3 +254,36 @@ func TestSetupChmodsWorldReadableLog(t *testing.T) {
 		t.Fatalf("log mode=%04o want owner-only", perm)
 	}
 }
+
+func TestRedactIRCHydraTokens(t *testing.T) {
+	for in, want := range map[string]string{
+		"HYDRA ATTACH sid42 0.5feceb66":                  "HYDRA ATTACH sid42 ***",
+		":leaf1.example.net HYDRA TOKEN 3 3.4e074085":    ":leaf1.example.net HYDRA TOKEN 3 ***",
+		":leaf1.example.net HYDRA SESSION sid42 0 1:a/1": ":leaf1.example.net HYDRA SESSION sid42 0 1:a/1",
+		"HYDRA ENABLE": "HYDRA ENABLE",
+	} {
+		if got := RedactIRC(in); got != want {
+			t.Errorf("RedactIRC(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := redactIRCFallback("HYDRA TOKEN 3 3.secret"); strings.Contains(got, "secret") {
+		t.Errorf("fallback leaked: %q", got)
+	}
+}
+
+func TestRedactIRCResumeTokens(t *testing.T) {
+	for in, want := range map[string]string{
+		"RESUME A8KgnZPYDaRiGMzZ":                 "RESUME ***",
+		":leaf1.example.net RESUME TOKEN 4e0740":  ":leaf1.example.net RESUME TOKEN ***",
+		":leaf1.example.net RESUME SUCCESS alice": ":leaf1.example.net RESUME SUCCESS alice",
+	} {
+		if got := RedactIRC(in); got != want {
+			t.Errorf("RedactIRC(%q) = %q, want %q", in, got, want)
+		}
+	}
+	for _, in := range []string{"RESUME secret extra :x", "RESUME TOKEN secret :x y"} {
+		if got := redactIRCFallback(in); strings.Contains(got, "secret") {
+			t.Errorf("fallback leaked: %q", got)
+		}
+	}
+}

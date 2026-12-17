@@ -496,3 +496,210 @@ func TestOpenWaitsOutAnotherWriter(t *testing.T) {
 		t.Fatalf("COMMIT: %v", err)
 	}
 }
+
+func TestNetworkHydraStandbys(t *testing.T) {
+	s := openTemp(t)
+	ctx := context.Background()
+	if _, err := s.UpsertNetwork(ctx, Network{Name: "n", Host: "h", Port: 6697, Nick: "me", HydraStandbys: 2, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.NetworkByName(ctx, "n")
+	if err != nil || n.HydraStandbys != 2 {
+		t.Fatalf("NetworkByName: standbys=%d err=%v", n.HydraStandbys, err)
+	}
+	nets, err := s.ListNetworks(ctx)
+	if err != nil || len(nets) != 1 || nets[0].HydraStandbys != 2 {
+		t.Fatalf("ListNetworks: %+v err=%v", nets, err)
+	}
+}
+
+func TestNetworkHydraServers(t *testing.T) {
+	s := openTemp(t)
+	ctx := context.Background()
+	if _, err := s.UpsertNetwork(ctx, Network{Name: "n", Host: "h", Port: 6697, Nick: "me", HydraServers: "a:1,b:2", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.NetworkByName(ctx, "n")
+	nets, err2 := s.ListNetworks(ctx)
+	if err != nil || err2 != nil || n.HydraServers != "a:1,b:2" || nets[0].HydraServers != "a:1,b:2" {
+		t.Fatalf("got %q / %+v (%v %v)", n.HydraServers, nets, err, err2)
+	}
+}
+
+func TestRecentMsgIDs(t *testing.T) {
+	s := openTemp(t)
+	ctx := context.Background()
+	id, err := s.UpsertNetwork(ctx, Network{Name: "n", Host: "h", Port: 6697, Nick: "me", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, m := range []string{"m1", "", "m2", "m3", "m4"} {
+		if err := s.InsertMessage(ctx, Message{NetworkID: id, Target: "#c", Time: time.Unix(int64(i), 0), MsgID: m, Command: "PRIVMSG", Raw: "x"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.RecentMsgIDs(ctx, id, 3)
+	if err != nil || len(got) != 3 || got[0] != "m2" || got[1] != "m3" || got[2] != "m4" {
+		t.Fatalf("RecentMsgIDs = %v, %v; want the 3 newest, oldest first", got, err)
+	}
+}
+
+func TestNetworkWebSocketFields(t *testing.T) {
+	s := openTemp(t)
+	ctx := context.Background()
+	if _, err := s.UpsertNetwork(ctx, Network{
+		Name: "ws", Host: "irc.example", Port: 443, TLS: true, Nick: "me", Enabled: true,
+		WebSocket: true, WSPath: "/webirc",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.NetworkByName(ctx, "ws")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !n.WebSocket || n.WSPath != "/webirc" {
+		t.Fatalf("NetworkByName: websocket=%v ws_path=%q, want true/\"/webirc\"", n.WebSocket, n.WSPath)
+	}
+	nets, err := s.ListNetworks(ctx)
+	if err != nil || len(nets) != 1 {
+		t.Fatalf("ListNetworks: %v %d", err, len(nets))
+	}
+	if !nets[0].WebSocket || nets[0].WSPath != "/webirc" {
+		t.Fatalf("ListNetworks: websocket=%v ws_path=%q", nets[0].WebSocket, nets[0].WSPath)
+	}
+	// A default (non-WS) network reads back false/empty.
+	if _, err := s.UpsertNetwork(ctx, Network{Name: "plain", Host: "h", Port: 6697, TLS: true, Nick: "me", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := s.NetworkByName(ctx, "plain")
+	if p.WebSocket || p.WSPath != "" {
+		t.Fatalf("plain network: websocket=%v ws_path=%q, want false/empty", p.WebSocket, p.WSPath)
+	}
+}
+
+func TestApplyHostScheme(t *testing.T) {
+	cases := []struct {
+		in       string
+		wantHost string
+		wantWS   bool
+		wantTLS  bool
+		wantPath string
+		wantPort int // 0 = unchanged from the 6667 seed
+		wantRet  bool
+	}{
+		{"irc.example", "irc.example", false, true, "", 0, false},          // bare host: WS/TLS untouched (seed TLS=true)
+		{"wss://irc.example", "irc.example", true, true, "", 0, true},      // wss ⇒ WebSocket + TLS
+		{"ws://irc.example", "irc.example", true, false, "", 0, true},      // ws ⇒ WebSocket, no TLS
+		{"wss://irc.example:443/webirc", "irc.example", true, true, "/webirc", 443, true},
+		{"WSS://IRC.example/", "IRC.example", true, true, "", 0, true},     // scheme case-insensitive, "/" path ignored
+		{"irc://irc.example", "irc://irc.example", false, true, "", 0, false}, // non-ws scheme: not a transport claim
+	}
+	for _, c := range cases {
+		n := Network{TLS: true, Port: 6667} // seed like a fresh add
+		ret := ApplyHost(&n, c.in)
+		if ret != c.wantRet {
+			t.Errorf("ApplyHost(%q) returned %v, want %v", c.in, ret, c.wantRet)
+		}
+		if n.Host != c.wantHost {
+			t.Errorf("ApplyHost(%q): Host=%q want %q", c.in, n.Host, c.wantHost)
+		}
+		if n.WebSocket != c.wantWS {
+			t.Errorf("ApplyHost(%q): WebSocket=%v want %v", c.in, n.WebSocket, c.wantWS)
+		}
+		if n.TLS != c.wantTLS {
+			t.Errorf("ApplyHost(%q): TLS=%v want %v", c.in, n.TLS, c.wantTLS)
+		}
+		if n.WSPath != c.wantPath {
+			t.Errorf("ApplyHost(%q): WSPath=%q want %q", c.in, n.WSPath, c.wantPath)
+		}
+		wantPort := c.wantPort
+		if wantPort == 0 {
+			wantPort = 6667
+		}
+		if n.Port != wantPort {
+			t.Errorf("ApplyHost(%q): Port=%d want %d", c.in, n.Port, wantPort)
+		}
+	}
+}
+
+// A bare host must not clear an existing WebSocket flag — turning it off is
+// an explicit choice (--websocket=false), because a scheme-less host says
+// nothing about the transport.
+func TestApplyHostBareLeavesWebSocketAlone(t *testing.T) {
+	n := Network{WebSocket: true, TLS: true, WSPath: "/x", Port: 443}
+	ApplyHost(&n, "other.example")
+	if !n.WebSocket || n.WSPath != "/x" {
+		t.Fatalf("bare host changed WS state: websocket=%v ws_path=%q", n.WebSocket, n.WSPath)
+	}
+	if n.Host != "other.example" {
+		t.Fatalf("Host=%q, want other.example", n.Host)
+	}
+}
+
+// The uplink resume token round-trips, survives UpsertNetwork (a
+// `network mod` must not clobber it), and clears.
+func TestResumeTokenRoundTrip(t *testing.T) {
+	s := openTemp(t)
+	ctx := context.Background()
+	id, err := s.UpsertNetwork(ctx, Network{Name: "n", Host: "h", Port: 6697, Nick: "me", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tok, err := s.ResumeToken(ctx, id); err != nil || tok != "" {
+		t.Fatalf("fresh network: %q %v", tok, err)
+	}
+	if err := s.SetResumeToken(ctx, id, "tok1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpsertNetwork(ctx, Network{Name: "n", Host: "h2", Port: 6697, Nick: "me", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if tok, _ := s.ResumeToken(ctx, id); tok != "tok1" {
+		t.Fatalf("after upsert: %q", tok)
+	}
+	if err := s.SetResumeToken(ctx, id, ""); err != nil {
+		t.Fatal(err)
+	}
+	if tok, _ := s.ResumeToken(ctx, id); tok != "" {
+		t.Fatalf("after clear: %q", tok)
+	}
+}
+
+// TestMigrateDropsHydraSession: a database from a build that stored the
+// hydra session id (networks.hydra_session) loses the column on open, and
+// keeps its resume token.
+func TestMigrateDropsHydraSession(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "t.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	id, err := s.UpsertNetwork(ctx, Network{Name: "n", Host: "h", Port: 6697, Nick: "me", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`ALTER TABLE networks ADD COLUMN hydra_session TEXT NOT NULL DEFAULT ''`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetResumeToken(ctx, id, "tok"); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var n int
+	if err := s.db.QueryRow(`SELECT count(*) FROM pragma_table_info('networks') WHERE name='hydra_session'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatal("networks.hydra_session still present after migrate")
+	}
+	if tok, _ := s.ResumeToken(ctx, id); tok != "tok" {
+		t.Fatalf("resume token %q after migrate, want tok", tok)
+	}
+}

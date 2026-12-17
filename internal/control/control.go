@@ -23,6 +23,7 @@ const (
 	CmdDie              = "DIE"               // stop brain and keeper (QUIT every uplink)
 	CmdShutdown         = "SHUTDOWN"          // graceful brain stop (same as SIGTERM); keeper stays
 	CmdStatus           = "STATUS"            // live daemon/network status (OK <json>)
+	CmdHydraHandoff     = "HYDRA_HANDOFF"     // <name> [<attach-id>]: hand the network's hydra primary role to a standby
 )
 
 // Client sends a single command to a running daemon and returns the reply line.

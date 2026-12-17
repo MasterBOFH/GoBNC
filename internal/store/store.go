@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -124,7 +125,9 @@ func (s *Store) migrate() error {
 			tls_noverify INTEGER NOT NULL DEFAULT 0,
 			tls_cert TEXT NOT NULL DEFAULT '',
 			tls_key TEXT NOT NULL DEFAULT '',
-			bind_host TEXT NOT NULL DEFAULT ''
+			bind_host TEXT NOT NULL DEFAULT '',
+			hydra_standbys INTEGER NOT NULL DEFAULT 0,
+			hydra_servers TEXT NOT NULL DEFAULT ''
 		)`,
 		`CREATE TABLE IF NOT EXISTS channels (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -177,7 +180,16 @@ func (s *Store) migrate() error {
 	_, _ = s.db.Exec(`ALTER TABLE networks ADD COLUMN tls_key TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE networks ADD COLUMN bind_host TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE networks ADD COLUMN flood_lines INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE networks ADD COLUMN hydra_standbys INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE networks ADD COLUMN hydra_servers TEXT NOT NULL DEFAULT ''`)
 	_, _ = s.db.Exec(`ALTER TABLE networks ADD COLUMN sasl INTEGER NOT NULL DEFAULT 0`)
+	// Uplink resume state (see ResumeState).
+	_, _ = s.db.Exec(`ALTER TABLE networks ADD COLUMN resume_token TEXT NOT NULL DEFAULT ''`)
+	// hydra_session (a stored hydra session id, from before the server
+	// repeated HYDRA SESSION after a resume) is gone.
+	_, _ = s.db.Exec(`ALTER TABLE networks DROP COLUMN hydra_session`)
+	_, _ = s.db.Exec(`ALTER TABLE networks ADD COLUMN websocket INTEGER NOT NULL DEFAULT 0`)
+	_, _ = s.db.Exec(`ALTER TABLE networks ADD COLUMN ws_path TEXT NOT NULL DEFAULT ''`)
 	// Existing networks with password SASL credentials keep doing SASL.
 	_, _ = s.db.Exec(`UPDATE networks SET sasl=1 WHERE sasl_user != '' AND sasl_pass != '' AND sasl=0`)
 	// Existing DBs created before keeper_seq — must run before the unique
@@ -208,17 +220,17 @@ func (s *Store) migrate() error {
 
 // Network is a configured IRC network.
 type Network struct {
-	ID           int64
-	Name         string
-	Host         string
-	Port         int
-	TLS          bool
-	Nick         string
-	Username     string
-	Realname     string
-	Pass         string
-	SASLUser 	 string
-	SASLPass 	 string
+	ID       int64
+	Name     string
+	Host     string
+	Port     int
+	TLS      bool
+	Nick     string
+	Username string
+	Realname string
+	Pass     string
+	SASLUser string
+	SASLPass string
 	// SASL enables bouncer-owned SASL. With user+pass: SCRAM-SHA-256/PLAIN.
 	// With empty password and a client cert: EXTERNAL (optional user = authzid).
 	// Cert alone does not enable SASL.
@@ -237,6 +249,12 @@ type Network struct {
 	AltNick string
 	// NickRecovery enables nick ladder + ISON reclaim (default true for new networks).
 	NickRecovery bool
+	// HydraStandbys is how many IRCv3 hydra standby connections to keep
+	// (0 = hydra off); see docs/hydra.md.
+	HydraStandbys int
+	// HydraServers, when non-empty, is a comma-separated host:port list
+	// that replaces the network's HYDRA SERVERS advice for standbys.
+	HydraServers string
 	// TLSNoVerify skips uplink TLS certificate and hostname verification (self-signed / mismatched CN).
 	TLSNoVerify bool
 	// TLSCert / TLSKey are optional uplink client identity paths for this network.
@@ -246,6 +264,11 @@ type Network struct {
 	// BindHost is the local address for uplink dials on this network.
 	// Empty inherits gobnc.json bind_host; "none" or "-" disables.
 	BindHost string
+	// WebSocket makes the uplink an IRCv3 WebSocket connection
+	// (needed e.g. for an ircu2 that restricts resume to WebSocket
+	// clients). WSPath is the HTTP upgrade path, default "/".
+	WebSocket bool
+	WSPath    string
 }
 
 // Channel is an auto-join channel.
@@ -278,8 +301,8 @@ type Message struct {
 // UpsertNetwork inserts or updates a network by name.
 func (s *Store) UpsertNetwork(ctx context.Context, n Network) (int64, error) {
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO networks (name, host, port, tls, nick, username, realname, pass, sasl_user, sasl_pass, sasl, sasl_required, enabled, flood_burst, flood_rate, alt_nick, nick_recovery, tls_noverify, tls_cert, tls_key, bind_host, flood_lines)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO networks (name, host, port, tls, nick, username, realname, pass, sasl_user, sasl_pass, sasl, sasl_required, enabled, flood_burst, flood_rate, alt_nick, nick_recovery, tls_noverify, tls_cert, tls_key, bind_host, flood_lines, hydra_standbys, hydra_servers, websocket, ws_path)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(name) DO UPDATE SET
 			host=excluded.host, port=excluded.port, tls=excluded.tls, nick=excluded.nick,
 			username=excluded.username, realname=excluded.realname, pass=excluded.pass,
@@ -289,11 +312,13 @@ func (s *Store) UpsertNetwork(ctx context.Context, n Network) (int64, error) {
 			alt_nick=excluded.alt_nick, nick_recovery=excluded.nick_recovery,
 			tls_noverify=excluded.tls_noverify,
 			tls_cert=excluded.tls_cert, tls_key=excluded.tls_key,
-			bind_host=excluded.bind_host, flood_lines=excluded.flood_lines
+			bind_host=excluded.bind_host, flood_lines=excluded.flood_lines,
+			hydra_standbys=excluded.hydra_standbys, hydra_servers=excluded.hydra_servers,
+			websocket=excluded.websocket, ws_path=excluded.ws_path
 	`, n.Name, n.Host, n.Port, boolInt(n.TLS), n.Nick, n.Username, n.Realname, n.Pass,
 		n.SASLUser, n.SASLPass, boolInt(n.SASL), boolInt(n.SASLRequired), boolInt(n.Enabled),
 		n.FloodBurst, n.FloodRate, n.AltNick, boolInt(n.NickRecovery), boolInt(n.TLSNoVerify),
-		n.TLSCert, n.TLSKey, n.BindHost, boolInt(n.FloodLines))
+		n.TLSCert, n.TLSKey, n.BindHost, boolInt(n.FloodLines), n.HydraStandbys, n.HydraServers, boolInt(n.WebSocket), n.WSPath)
 	if err != nil {
 		return 0, err
 	}
@@ -307,7 +332,7 @@ func (s *Store) UpsertNetwork(ctx context.Context, n Network) (int64, error) {
 // ListNetworks returns all networks.
 func (s *Store) ListNetworks(ctx context.Context) ([]Network, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, host, port, tls, nick, username, realname, pass, sasl_user, sasl_pass, sasl, sasl_required, enabled, flood_burst, flood_rate, alt_nick, nick_recovery, tls_noverify, tls_cert, tls_key, bind_host, flood_lines
+		SELECT id, name, host, port, tls, nick, username, realname, pass, sasl_user, sasl_pass, sasl, sasl_required, enabled, flood_burst, flood_rate, alt_nick, nick_recovery, tls_noverify, tls_cert, tls_key, bind_host, flood_lines, hydra_standbys, hydra_servers, websocket, ws_path
 		FROM networks ORDER BY name`)
 	if err != nil {
 		return nil, err
@@ -316,10 +341,10 @@ func (s *Store) ListNetworks(ctx context.Context) ([]Network, error) {
 	var out []Network
 	for rows.Next() {
 		var n Network
-		var tls, saslOn, saslReq, en, nickRec, tlsNoVerify, floodLines int
+		var tls, saslOn, saslReq, en, nickRec, tlsNoVerify, floodLines, ws int
 		if err := rows.Scan(&n.ID, &n.Name, &n.Host, &n.Port, &tls, &n.Nick, &n.Username, &n.Realname,
 			&n.Pass, &n.SASLUser, &n.SASLPass, &saslOn, &saslReq, &en, &n.FloodBurst, &n.FloodRate, &n.AltNick, &nickRec, &tlsNoVerify,
-			&n.TLSCert, &n.TLSKey, &n.BindHost, &floodLines); err != nil {
+			&n.TLSCert, &n.TLSKey, &n.BindHost, &floodLines, &n.HydraStandbys, &n.HydraServers, &ws, &n.WSPath); err != nil {
 			return nil, err
 		}
 		n.TLS = tls != 0
@@ -329,6 +354,7 @@ func (s *Store) ListNetworks(ctx context.Context) ([]Network, error) {
 		n.NickRecovery = nickRec != 0
 		n.TLSNoVerify = tlsNoVerify != 0
 		n.FloodLines = floodLines != 0
+		n.WebSocket = ws != 0
 		out = append(out, n)
 	}
 	return out, rows.Err()
@@ -337,13 +363,13 @@ func (s *Store) ListNetworks(ctx context.Context) ([]Network, error) {
 // NetworkByName returns a network.
 func (s *Store) NetworkByName(ctx context.Context, name string) (Network, error) {
 	var n Network
-	var tls, saslOn, saslReq, en, nickRec, tlsNoVerify, floodLines int
+	var tls, saslOn, saslReq, en, nickRec, tlsNoVerify, floodLines, ws int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, name, host, port, tls, nick, username, realname, pass, sasl_user, sasl_pass, sasl, sasl_required, enabled, flood_burst, flood_rate, alt_nick, nick_recovery, tls_noverify, tls_cert, tls_key, bind_host, flood_lines
+		SELECT id, name, host, port, tls, nick, username, realname, pass, sasl_user, sasl_pass, sasl, sasl_required, enabled, flood_burst, flood_rate, alt_nick, nick_recovery, tls_noverify, tls_cert, tls_key, bind_host, flood_lines, hydra_standbys, hydra_servers, websocket, ws_path
 		FROM networks WHERE name=?`, name).Scan(
 		&n.ID, &n.Name, &n.Host, &n.Port, &tls, &n.Nick, &n.Username, &n.Realname,
 		&n.Pass, &n.SASLUser, &n.SASLPass, &saslOn, &saslReq, &en, &n.FloodBurst, &n.FloodRate, &n.AltNick, &nickRec, &tlsNoVerify,
-		&n.TLSCert, &n.TLSKey, &n.BindHost, &floodLines)
+		&n.TLSCert, &n.TLSKey, &n.BindHost, &floodLines, &n.HydraStandbys, &n.HydraServers, &ws, &n.WSPath)
 	if err != nil {
 		return n, err
 	}
@@ -354,7 +380,76 @@ func (s *Store) NetworkByName(ctx context.Context, name string) (Network, error)
 	n.NickRecovery = nickRec != 0
 	n.TLSNoVerify = tlsNoVerify != 0
 	n.FloodLines = floodLines != 0
+	n.WebSocket = ws != 0
 	return n, nil
+}
+
+// ApplyHost sets n.Host from a user-supplied host that may carry a
+// ws://<host> or wss://<host>[:port][/path] scheme. A scheme makes the
+// network a WebSocket uplink — wss implies TLS, ws implies plaintext — and
+// fills WSPath from the URL path and n.Port from a URL port if present.
+// A bare host (no "://") is stored verbatim and leaves WebSocket, TLS, and
+// WSPath untouched, so an existing network's other settings survive a plain
+// host change. Returns true if a WebSocket scheme was applied. To turn a
+// WebSocket network back into a plain one, set WebSocket=false explicitly
+// (a bare host does not clear it — a host with no scheme is not a claim
+// about the transport).
+func ApplyHost(n *Network, host string) bool {
+	if !strings.Contains(host, "://") {
+		n.Host = host
+		return false
+	}
+	u, err := url.Parse(host)
+	if err != nil {
+		n.Host = host
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "wss":
+		n.WebSocket, n.TLS = true, true
+	case "ws":
+		n.WebSocket, n.TLS = true, false
+	default:
+		// Not a WebSocket scheme (e.g. an accidental irc://): keep the
+		// bare hostname, don't invent a transport.
+		n.Host = host
+		return false
+	}
+	n.Host = u.Hostname()
+	if p := u.Port(); p != "" {
+		if pi, perr := strconv.Atoi(p); perr == nil {
+			n.Port = pi
+		}
+	}
+	if u.Path != "" && u.Path != "/" {
+		n.WSPath = u.Path
+	}
+	return true
+}
+
+// SetResumeToken stores the IRCv3 resume token of the network's uplink
+// session (empty clears it). Not a Network field and not touched by
+// UpsertNetwork: it is session state learned from the wire, not
+// configuration, and a `network mod` must never clobber it. It lives here
+// rather than in the keeper's blob store because it has to outlive what
+// the blob does not — the uplink connection (the blob is cleared on every
+// disconnect, the moment the token is needed) and the keeper process.
+// Same trust level as sasl_pass, already stored in clear: whoever holds
+// the token can take over the session.
+func (s *Store) SetResumeToken(ctx context.Context, networkID int64, token string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE networks SET resume_token=? WHERE id=?`, token, networkID)
+	return err
+}
+
+// ResumeToken returns the stored resume token for networkID, or "" when
+// none is held (or the network does not exist).
+func (s *Store) ResumeToken(ctx context.Context, networkID int64) (string, error) {
+	var tok string
+	err := s.db.QueryRowContext(ctx, `SELECT resume_token FROM networks WHERE id=?`, networkID).Scan(&tok)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return tok, err
 }
 
 // DeleteNetwork removes a network by name.
@@ -638,6 +733,29 @@ func (s *Store) TargetsBetween(ctx context.Context, networkID int64, lo, hi time
 			t, _ = time.Parse(time.RFC3339, ts)
 		}
 		out = append(out, TargetActivity{Target: target, Time: t})
+	}
+	return out, rows.Err()
+}
+
+// RecentMsgIDs returns the msgids of networkID's most recent stored
+// messages, oldest first, at most limit (empty msgids skipped).
+func (s *Store) RecentMsgIDs(ctx context.Context, networkID int64, limit int) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT msgid FROM (
+			SELECT id, msgid FROM messages WHERE network_id=? AND msgid != ''
+			ORDER BY id DESC LIMIT ?
+		) ORDER BY id ASC`, networkID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
 	}
 	return out, rows.Err()
 }

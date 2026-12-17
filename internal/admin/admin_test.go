@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -19,6 +20,12 @@ type memRuntime struct {
 	status                     Status
 	statusOK                   bool
 	statusErr                  error
+	handoffs                   [][2]string
+}
+
+func (m *memRuntime) HydraHandoff(name, attachID string) error {
+	m.handoffs = append(m.handoffs, [2]string{name, attachID})
+	return nil
 }
 
 func (m *memRuntime) StartNetwork(name string) (bool, error) {
@@ -136,7 +143,7 @@ func TestInlineSASLPass(t *testing.T) {
 	deps := testDeps(t, rt)
 	opts := Options{AllowInlineSASLPass: true}
 	lines, err := Run(context.Background(), deps, opts, []string{
-		"network", "add", "n1", "irc.example", "6697", "nick",
+		"network", "add", "n1", "irc.example", "6697", "--nick=nick",
 		"--sasl-user=me", "--sasl-pass=s3cret",
 	})
 	if err != nil {
@@ -157,7 +164,7 @@ func TestInlineSASLPass(t *testing.T) {
 	}
 
 	_, err = Run(context.Background(), deps, opts, []string{
-		"network", "add", "n1ext", "irc.example", "6697", "nick",
+		"network", "add", "n1ext", "irc.example", "6697", "--nick=nick",
 		"--sasl-user=MrIron",
 	})
 	if err != nil {
@@ -172,14 +179,14 @@ func TestInlineSASLPass(t *testing.T) {
 	}
 
 	_, err = Run(context.Background(), deps, opts, []string{
-		"network", "add", "n2", "irc.example", "6697", "nick", "--sasl-pass",
+		"network", "add", "n2", "irc.example", "6697", "--nick=nick", "--sasl-pass",
 	})
 	if err == nil || !strings.Contains(err.Error(), "--sasl-pass=secret") {
 		t.Fatalf("bare --sasl-pass: %v", err)
 	}
 
 	_, err = Run(context.Background(), deps, Options{}, []string{
-		"network", "add", "n3", "irc.example", "6697", "nick", "--sasl-pass=x",
+		"network", "add", "n3", "irc.example", "6697", "--nick=nick", "--sasl-pass=x",
 	})
 	if err == nil || !strings.Contains(err.Error(), "not allowed") {
 		t.Fatalf("CLI inline reject: %v", err)
@@ -191,7 +198,7 @@ func TestNetworkTLSCertFlags(t *testing.T) {
 	deps := testDeps(t, rt)
 	opts := Options{AllowInlineSASLPass: true}
 	_, err := Run(context.Background(), deps, opts, []string{
-		"network", "add", "n1", "irc.example", "6697", "nick",
+		"network", "add", "n1", "irc.example", "6697", "--nick=nick",
 		"--tls-cert=certs/a.crt", "--tls-key=certs/a.key",
 	})
 	if err != nil {
@@ -224,7 +231,7 @@ func TestNetworkBindHostFlags(t *testing.T) {
 	deps := testDeps(t, rt)
 	opts := Options{AllowInlineSASLPass: true}
 	_, err := Run(context.Background(), deps, opts, []string{
-		"network", "add", "n1", "irc.example", "6697", "nick",
+		"network", "add", "n1", "irc.example", "6697", "--nick=nick",
 		"--bind-host=198.51.100.2",
 	})
 	if err != nil {
@@ -257,7 +264,7 @@ func TestNetworkFloodLinesFlag(t *testing.T) {
 	deps := testDeps(t, rt)
 	opts := Options{AllowInlineSASLPass: true}
 	_, err := Run(context.Background(), deps, opts, []string{
-		"network", "add", "n1", "irc.example", "6667", "nick",
+		"network", "add", "n1", "irc.example", "6667", "--nick=nick",
 		"--flood-lines=true",
 	})
 	if err != nil {
@@ -305,7 +312,7 @@ func TestNetworkAddDefaultsToFloodLines(t *testing.T) {
 		{"bytes", []string{"--flood-burst=512", "--flood-rate=256"}, false},
 		{"bytes-and-lines", []string{"--flood-rate=256", "--flood-lines=true"}, true},
 	} {
-		args := append([]string{"network", "add", tc.name, "irc.example", "6667", "nick"}, tc.flags...)
+		args := append([]string{"network", "add", tc.name, "irc.example", "6667", "--nick=nick"}, tc.flags...)
 		if _, err := Run(context.Background(), deps, opts, args); err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
@@ -324,7 +331,7 @@ func TestNetworkSASLFlag(t *testing.T) {
 	deps := testDeps(t, rt)
 	opts := Options{AllowInlineSASLPass: true}
 	_, err := Run(context.Background(), deps, opts, []string{
-		"network", "add", "ext", "irc.example", "6697", "nick",
+		"network", "add", "ext", "irc.example", "6697", "--nick=nick",
 		"--sasl=true", "--tls-cert=certs/c.crt", "--tls-key=certs/c.key",
 	})
 	if err != nil {
@@ -356,7 +363,7 @@ func TestNetworkListRehash(t *testing.T) {
 	rt := &memRuntime{startOK: true}
 	deps := testDeps(t, rt)
 	_, err := Run(context.Background(), deps, Options{AllowInlineSASLPass: true}, []string{
-		"network", "add", "n1", "h", "6697", "nick",
+		"network", "add", "n1", "h", "6697", "--nick=nick",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -467,5 +474,154 @@ func TestFormatStatusVersions(t *testing.T) {
 	joined = strings.Join(lines, "\n")
 	if strings.Contains(joined, "brain") || strings.Contains(joined, "keeper") {
 		t.Fatalf("offline status should omit versions: %q", joined)
+	}
+}
+
+func TestNetworkHydraFlag(t *testing.T) {
+	rt := &memRuntime{startOK: true, reloadOK: true}
+	deps := testDeps(t, rt)
+	opts := Options{AllowInlineSASLPass: true}
+	ctx := context.Background()
+	if _, err := Run(ctx, deps, opts, []string{"network", "add", "h", "irc.example", "6697", "--nick=nick", "--hydra=2"}); err != nil {
+		t.Fatal(err)
+	}
+	n, err := deps.Store.NetworkByName(ctx, "h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n.HydraStandbys != 2 {
+		t.Fatalf("HydraStandbys=%d after add --hydra=2", n.HydraStandbys)
+	}
+	if _, err := Run(ctx, deps, opts, []string{"network", "mod", "h", "--hydra=0"}); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ = deps.Store.NetworkByName(ctx, "h"); n.HydraStandbys != 0 {
+		t.Fatalf("HydraStandbys=%d after mod --hydra=0", n.HydraStandbys)
+	}
+	for _, bad := range []string{"--hydra=4", "--hydra=-1", "--hydra=x"} {
+		if _, err := Run(ctx, deps, opts, []string{"network", "mod", "h", bad}); err == nil {
+			t.Fatalf("%s accepted", bad)
+		}
+	}
+	lines, err := Run(ctx, deps, opts, []string{"network", "list"})
+	if err != nil || len(lines) != 1 || !strings.Contains(lines[0], "hydra=0") {
+		t.Fatalf("list = %q, %v", lines, err)
+	}
+}
+
+func TestNetworkHandoff(t *testing.T) {
+	rt := &memRuntime{}
+	deps := testDeps(t, rt)
+	opts := Options{AllowInlineSASLPass: true}
+	ctx := context.Background()
+	for _, args := range [][]string{
+		{"network", "handoff", "libera"},
+		{"network", "handoff", "libera", "2:17/4"},
+	} {
+		if _, err := Run(ctx, deps, opts, args); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+	}
+	deps.CurrentNetwork = "undernet"
+	for _, args := range [][]string{{"network", "handoff"}, {"network", "handoff", "3:1/9"}} {
+		if _, err := Run(ctx, deps, opts, args); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+	}
+	want := [][2]string{{"libera", ""}, {"libera", "2:17/4"}, {"undernet", ""}, {"undernet", "3:1/9"}}
+	if fmt.Sprint(rt.handoffs) != fmt.Sprint(want) {
+		t.Fatalf("handoffs %v, want %v", rt.handoffs, want)
+	}
+	deps.CurrentNetwork = ""
+	if _, err := Run(ctx, deps, opts, []string{"network", "handoff"}); err == nil {
+		t.Fatal("handoff without a network accepted")
+	}
+}
+
+func TestNetworkHydraServersFlag(t *testing.T) {
+	rt := &memRuntime{startOK: true, reloadOK: true}
+	deps := testDeps(t, rt)
+	opts := Options{AllowInlineSASLPass: true}
+	ctx := context.Background()
+	if _, err := Run(ctx, deps, opts, []string{"network", "add", "h", "irc.example", "6697", "--nick=nick", "--hydra=1", "--hydra-servers=a.example:6697,[2001:db8::1]:6697"}); err != nil {
+		t.Fatal(err)
+	}
+	n, _ := deps.Store.NetworkByName(ctx, "h")
+	if n.HydraServers != "a.example:6697,[2001:db8::1]:6697" {
+		t.Fatalf("HydraServers=%q", n.HydraServers)
+	}
+	for _, bad := range []string{"--hydra-servers=a.example", "--hydra-servers=a.example:0", "--hydra-servers=:6697"} {
+		if _, err := Run(ctx, deps, opts, []string{"network", "mod", "h", bad}); err == nil {
+			t.Fatalf("%s accepted", bad)
+		}
+	}
+	if _, err := Run(ctx, deps, opts, []string{"network", "mod", "h", "--hydra-servers=wss://edge.example/irc,b.example:6697"}); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ = deps.Store.NetworkByName(ctx, "h"); n.HydraServers != "wss://edge.example/irc,b.example:6697" {
+		t.Fatalf("wss server: %q", n.HydraServers)
+	}
+	for _, bad := range []string{"--hydra-servers=ws://edge.example", "--hydra-servers=wss://edge.example:99999"} {
+		if _, err := Run(ctx, deps, opts, []string{"network", "mod", "h", bad}); err == nil {
+			t.Fatalf("%s accepted", bad)
+		}
+	}
+	if _, err := Run(ctx, deps, opts, []string{"network", "mod", "h", "--hydra-servers=none"}); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ = deps.Store.NetworkByName(ctx, "h"); n.HydraServers != "" {
+		t.Fatalf("not cleared: %q", n.HydraServers)
+	}
+}
+
+// network add: the port is optional and defaults by transport; the nick
+// is --nick= only, never a positional.
+func TestNetworkAddPortDefaultsAndNickFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		wantPort int
+		wantWS   bool
+		wantTLS  bool
+	}{
+		{"tcp tls", []string{"irc.example"}, 6697, false, true},
+		{"tcp plain", []string{"irc.example", "--tls=false"}, 6667, false, false},
+		{"wss", []string{"wss://irc.example"}, 443, true, true},
+		{"ws", []string{"ws://irc.example"}, 80, true, false},
+		{"explicit port", []string{"irc.example", "7000"}, 7000, false, true},
+		{"url port", []string{"wss://irc.example:8443/irc"}, 8443, true, true},
+		{"explicit port beats url port", []string{"wss://irc.example:8443", "9443"}, 9443, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deps := testDeps(t, &memRuntime{startOK: true})
+			args := append([]string{"network", "add", "n"}, tc.args...)
+			args = append(args, "--nick=me")
+			if _, err := Run(context.Background(), deps, Options{}, args); err != nil {
+				t.Fatalf("%v: %v", args, err)
+			}
+			n, err := deps.Store.NetworkByName(context.Background(), "n")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n.Port != tc.wantPort || n.WebSocket != tc.wantWS || n.TLS != tc.wantTLS || n.Nick != "me" {
+				t.Fatalf("got port=%d ws=%v tls=%v nick=%q, want port=%d ws=%v tls=%v nick=me",
+					n.Port, n.WebSocket, n.TLS, n.Nick, tc.wantPort, tc.wantWS, tc.wantTLS)
+			}
+		})
+	}
+
+	// A bare word where the port would go is not a nick.
+	deps := testDeps(t, &memRuntime{startOK: true})
+	if _, err := Run(context.Background(), deps, Options{}, []string{"network", "add", "n", "irc.example", "somenick"}); err == nil || !strings.Contains(err.Error(), "--nick=") {
+		t.Fatalf("positional nick accepted or wrong error: %v", err)
+	}
+	// Nor after the port.
+	if _, err := Run(context.Background(), deps, Options{}, []string{"network", "add", "n", "irc.example", "6697", "somenick"}); err == nil || !strings.Contains(err.Error(), "--nick=") {
+		t.Fatalf("positional nick after port accepted or wrong error: %v", err)
+	}
+	// Without --nick= and no default_nick, it's an error that names the flag.
+	deps.Nick = ""
+	if _, err := Run(context.Background(), deps, Options{}, []string{"network", "add", "n", "irc.example"}); err == nil || !strings.Contains(err.Error(), "--nick=") {
+		t.Fatalf("missing nick: %v", err)
 	}
 }

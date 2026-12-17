@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/MasterBOFH/GoBNC/internal/brain"
 	"github.com/MasterBOFH/GoBNC/internal/keeper"
 	"github.com/MasterBOFH/GoBNC/internal/registration"
 	"github.com/MasterBOFH/GoBNC/internal/session"
@@ -75,6 +76,11 @@ func (s *Server) runDemux(ctx context.Context) {
 					sess.HandleDisconnect(networkEventErr(ev))
 				}
 			}
+		case ev, ok := <-s.driver.HydraEvents():
+			if !ok {
+				return
+			}
+			s.handleHydraEvent(ev)
 		case dr, ok := <-s.driver.DialResults():
 			if !ok {
 				return
@@ -90,7 +96,23 @@ func (s *Server) runDemux(ctx context.Context) {
 
 func (s *Server) dispatchLine(line keeper.LineMsg) {
 	if sess := s.sessionByNetwork(line.Network); sess != nil {
-		sess.HandleLine(line.Raw, line.Seq)
+		// A standby's HYDRA PRIMARY that promoted it: put the session's
+		// state on the new primary connection, and only then acknowledge
+		// the line — a brain that dies first gets it again from the keeper
+		// and the resumed brain completes the takeover (brain.RestoreHydra).
+		if brain.IsHydraPromotion(line.Raw) {
+			s.completeHydraPromotion(line.Network, sess)
+			if err := s.driver.AckSeq(line.Network, line.Seq); err != nil {
+				s.log.Warn("AckSeq", "network", line.Network, "seq", line.Seq, "err", err)
+			}
+			return
+		}
+		// A line without content is one Driver only needs acknowledged:
+		// hydra standby traffic, or a duplicate of a message already
+		// delivered from another connection (see internal/brain/hydra.go).
+		if len(line.Raw) > 0 {
+			sess.HandleLine(line.Raw, line.Seq)
+		}
 		// Ack only after HandleLine has fully returned — including
 		// any blob push its processing triggered, since
 		// Driver.PushBlob blocks for its own confirmation before
@@ -106,6 +128,44 @@ func (s *Server) dispatchLine(line keeper.LineMsg) {
 			s.log.Warn("AckSeq", "network", line.Network, "seq", line.Seq, "err", err)
 		}
 	}
+}
+
+// handleHydraEvent persists hydra state to the keeper and tells the
+// network's clients about takeovers. Runs on the demux goroutine, like
+// every other blob push that follows from uplink traffic.
+func (s *Server) handleHydraEvent(ev brain.HydraEvent) {
+	switch ev.Kind {
+	case brain.HydraStateChanged:
+		// A standby attached (its blob starts empty) or the roster or token
+		// changed: every live connection carries the session's state, so a
+		// brain resumed after the primary was lost can resume from a standby.
+		if err := s.driver.RepublishBlob(ev.Network); err != nil {
+			s.log.Warn("hydra: republish blob", "network", ev.Network, "err", err)
+		}
+		if err := s.driver.PersistHydra(ev.Network); err != nil {
+			s.log.Warn("hydra: persist", "network", ev.Network, "err", err)
+		}
+		return
+	}
+	if ev.Text != "" {
+		if sess := s.sessionByNetwork(ev.Network); sess != nil {
+			sess.Broadcast("hydra: " + ev.Text)
+		}
+	}
+}
+
+// completeHydraPromotion runs on the demux goroutine, in line order, for
+// the HYDRA PRIMARY that promoted a standby (see dispatchLine).
+func (s *Server) completeHydraPromotion(id keeper.NetworkID, sess *session.Session) {
+	if err := s.driver.RepublishBlob(id); err != nil {
+		s.log.Warn("hydra: republish blob", "network", id, "err", err)
+	}
+	if err := s.driver.PersistHydra(id); err != nil {
+		s.log.Warn("hydra: persist", "network", id, "err", err)
+	}
+	// The roster may be wrong across a takeover (split QUITs from the
+	// cut-off primary, state changes only a standby saw): re-read it.
+	sess.ResyncChannels()
 }
 
 func networkEventErr(ev keeper.NetworkEventMsg) error {

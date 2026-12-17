@@ -40,7 +40,7 @@ func runCLI(args []string) error {
   auth add-fingerprint <sha256-hex> [label]
   auth list-fingerprints
   auth delete-fingerprint <#N|sha256-hex|prefix>
-  network add <name> <host> <port> [nick] [--nick=] [--tls=true] [--tls-noverify=true|false] [--tls-cert=] [--tls-key=] [--bind-host=] [--user=] [--realname=] [--sasl=true|false] [--sasl-user=] [--sasl-pass] [--flood-burst=] [--flood-rate=] [--alt-nick=] [--nick-recovery=true|false]
+  network add <name> <host|ws://host|wss://host> [port] [--nick=] [--tls=true] [--tls-noverify=true|false] [--tls-cert=] [--tls-key=] [--bind-host=] [--user=] [--realname=] [--sasl=true|false] [--sasl-user=] [--sasl-pass] [--flood-burst=] [--flood-rate=] [--alt-nick=] [--nick-recovery=true|false]
   network mod <name> [--host=] [--port=] [--nick=] [--tls=true|false] [--tls-noverify=true|false] [--tls-cert=] [--tls-key=] [--bind-host=] [--user=] [--realname=] [--sasl=true|false] [--sasl-user=] [--sasl-pass] [--flood-burst=] [--flood-rate=] [--alt-nick=] [--nick-recovery=true|false]
   network list
   network delete <name>
@@ -93,6 +93,9 @@ gobnc.json; none or - uses the OS default).
 when sasl is on, password is empty, and a client cert is present — optional
 --sasl-user= is sent as the EXTERNAL authorization identity). A client cert alone
 does not enable SASL. network add with --sasl-user= implies --sasl=true.
+<host> may be a bare hostname or a ws://host / wss://host[:port][/path] URL;
+a wss:// (or ws://) host makes the uplink a WebSocket connection (wss = TLS,
+ws = plaintext) and sets the upgrade path — equivalent to --websocket=true.
 network add uses default_nick / default_username / default_realname / default_alt_nick
 from gobnc.json when those fields are omitted.
 Pass --sasl-pass (no value) to prompt for a SASL password.`)
@@ -308,7 +311,7 @@ func cmdCanUpgrade() error {
 	fmt.Printf("keeper-upgrade %s\n", u.String())
 	switch u {
 	case version.UpgradeShould:
-		fmt.Printf("running keeper is older than this binary (keeper %d) but compatible; gobnc die then start to spawn a new keeper (drops uplinks)\n", version.KeeperVersion)
+		fmt.Printf("running keeper is older than this binary (keeper %d) but compatible; gobnc die then start to spawn a new keeper (reconnects every uplink; a network that negotiated IRCv3 resume resumes its session, once the running keeper is itself generation >= 2)\n", version.KeeperVersion)
 	case version.UpgradeMust:
 		fmt.Printf("running keeper is incompatible; this binary requires keeper >= %d. gobnc die then start this binary so it can spawn a new keeper\n", version.MinKeeperVersion)
 		return errMustUpgrade

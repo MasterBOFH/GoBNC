@@ -65,6 +65,11 @@ type Server struct {
 	// consumed, so a later admin-triggered StartNetworkByName/
 	// ReconnectNetwork for the same network always dials for real.
 	resumedAtBoot map[keeper.NetworkID]bool
+	// resumePrimary maps a logical network to the keeper network holding
+	// its live primary connection at attach time — itself, or a hydra
+	// slot (brain.ResumedPrimary). Its Blob is what the network resumes
+	// from. Built with resumedAtBoot.
+	resumePrimary map[keeper.NetworkID]keeper.NetworkStatus
 
 	certs *certHolder
 	dl    *downlink.Listener
@@ -179,16 +184,52 @@ func (s *Server) bootstrapKeeper(ctx context.Context) error {
 		s.log.Info("attached to an existing keeper")
 	}
 	s.keeperClient = res.Client
-	s.driver = brain.NewDriver(s.keeperClient, brain.WithLogger(s.log))
+	s.driver = brain.NewDriver(s.keeperClient, brain.WithLogger(s.log), brain.WithResumeStore(s.storeResumeState))
 	s.driver.SetMaxFloodQueue(s.cfg.MaxFloodQueue)
 
-	s.resumedAtBoot = make(map[keeper.NetworkID]bool, len(res.Client.Networks))
-	for _, st := range res.Client.Networks {
-		if st.State == keeper.Connected {
-			s.resumedAtBoot[st.ID] = true
+	s.noteKeeperRoster(res.Client.Networks)
+	return nil
+}
+
+// quitLine is the QUIT an operator's disconnect or reconnect ends a
+// network's session with.
+func (s *Server) quitLine() string {
+	s.mu.RLock()
+	msg := s.cfg.QuitMessage
+	s.mu.RUnlock()
+	if msg == "" {
+		return "QUIT"
+	}
+	return "QUIT :" + msg
+}
+
+// storeResumeState persists a network's uplink resume state (see
+// brain.ResumeState). Keeper network IDs are store network IDs.
+func (s *Server) storeResumeState(n keeper.NetworkID, st brain.ResumeState) {
+	if err := s.store.SetResumeToken(context.Background(), int64(n), st.Token); err != nil {
+		s.log.Error("store resume token", "network", n, "err", err)
+	}
+}
+
+// noteKeeperRoster builds resumedAtBoot and resumePrimary from the
+// keeper's attach-time roster. A network's live primary may be a hydra
+// slot (a keeper network of its own, see internal/brain/hydra.go) rather
+// than the network's own ID, whose connection may have been lost to a
+// takeover.
+func (s *Server) noteKeeperRoster(statuses []keeper.NetworkStatus) {
+	s.resumedAtBoot = make(map[keeper.NetworkID]bool, len(statuses))
+	s.resumePrimary = make(map[keeper.NetworkID]keeper.NetworkStatus, len(statuses))
+	for _, st := range statuses {
+		n, _ := brain.LogicalNetwork(st.ID)
+		if _, done := s.resumePrimary[n]; done {
+			continue
+		}
+		primary, live := brain.ResumedPrimary(n, statuses)
+		s.resumePrimary[n] = primary
+		if live {
+			s.resumedAtBoot[n] = true
 		}
 	}
-	return nil
 }
 
 // SetConfigPath records the bootstrap JSON path used by Rehash (SIGHUP / REHASH).
@@ -530,6 +571,18 @@ func (s *Server) handleControl(c net.Conn) {
 			} else {
 				reply = "OK"
 			}
+		case control.CmdHydraHandoff:
+			attach := ""
+			if len(parts) > 2 {
+				attach = parts[2]
+			}
+			if len(parts) < 2 {
+				reply = "ERR usage: HYDRA_HANDOFF <name> [<attach-id>]"
+			} else if err := s.HydraHandoff(parts[1], attach); err != nil {
+				reply = "ERR " + err.Error()
+			} else {
+				reply = "OK"
+			}
 		case control.CmdReconnectNetwork:
 			if len(parts) < 2 {
 				reply = "ERR usage: RECONNECT_NETWORK <name>"
@@ -854,6 +907,16 @@ func (s *Server) registerNetworkLocked(n store.Network) (*session.Session, error
 	// every caller (Run's boot pass, StartNetworkByName), so the flag is
 	// still accurate at this point for whichever it is.
 	if s.resumedAtBoot[netID] {
+		if s.hasHydraStateLocked(n) {
+			s.driver.RestoreHydra(netID, s.resumePrimary[netID], s.keeperClient.Networks)
+			// Messages the previous brain already delivered must not come
+			// through again from another connection after the restart.
+			if ids, err := s.store.RecentMsgIDs(s.runCtx, netID, brain.HydraSeenSize); err != nil {
+				s.log.Warn("hydra: seeding delivered msgids", "network", n.Name, "err", err)
+			} else {
+				s.driver.SeedHydraSeen(netID, ids)
+			}
+		}
 		s.driver.RegisterResumedNetwork(netID, s.networkConfigForLocked(n))
 		// Gap-only delivery (see docs/keeper-design.md) means this
 		// network's original registration burst will never be replayed —
@@ -869,12 +932,34 @@ func (s *Server) registerNetworkLocked(n store.Network) (*session.Session, error
 	return sess, nil
 }
 
+// hasHydraStateLocked reports whether network n has hydra configured or
+// the keeper holds hydra state or slots for it from a previous brain —
+// whether a resumed n needs brain.Driver.RestoreHydra. Caller must hold
+// s.mu.
+func (s *Server) hasHydraStateLocked(n store.Network) bool {
+	if n.HydraStandbys > 0 {
+		return true
+	}
+	if _, _, ok := brain.HydraBlobPrimary(s.resumePrimary[n.ID].Blob); ok {
+		return true
+	}
+	for _, st := range s.keeperClient.Networks {
+		if ln, k := brain.LogicalNetwork(st.ID); ln == n.ID && k != 0 && st.State == keeper.Connected {
+			return true
+		}
+	}
+	return false
+}
+
 // blobForLocked returns netID's blob snapshot from this brain's own
 // attach-time HelloAck (s.keeperClient.Networks — see
 // keeper.NetworkStatus.Blob's doc comment), or nil if netID isn't there
 // (a network the keeper has never held, or one whose blob is empty).
 // Caller must hold s.mu.
 func (s *Server) blobForLocked(netID keeper.NetworkID) []keeper.BlobEntry {
+	if st, ok := s.resumePrimary[netID]; ok {
+		return st.Blob
+	}
 	for _, st := range s.keeperClient.Networks {
 		if st.ID == netID {
 			return st.Blob
@@ -890,6 +975,19 @@ func (s *Server) blobForLocked(netID keeper.NetworkID) []keeper.BlobEntry {
 // must hold s.mu.
 func (s *Server) dialNetworkLocked(n store.Network, sess *session.Session) error {
 	netID := sess.NetworkID()
+	// A WebSocket uplink needs a keeper that can dial one. An older keeper
+	// silently ignores DialConfig.WebSocket and dials a plain stream (see
+	// keeper.DialConfig / version.WSMinKeeperVersion), so refuse rather
+	// than connect wrongly. Only the fresh-dial path checks this: a network
+	// the keeper already held (resumedAtBoot) is by definition already
+	// connected the way it was dialled, on a keeper that supported it.
+	if n.WebSocket && !s.resumedAtBoot[netID] {
+		if running := version.NormalizeKeeperVersion(s.keeperClient.KeeperVersion); running < version.WSMinKeeperVersion {
+			delete(s.sess, n.Name)
+			delete(s.sessByNetID, netID)
+			return fmt.Errorf("network %q needs a WebSocket-capable keeper (>= gen %d); running keeper is gen %d — restart it (gobnc die, then start)", n.Name, version.WSMinKeeperVersion, running)
+		}
+	}
 	if s.resumedAtBoot[netID] {
 		// The keeper already holds this network's uplink live — this
 		// brain process is resuming after a restart, not starting fresh.
@@ -932,7 +1030,18 @@ func (s *Server) dialNetworkLocked(n store.Network, sess *session.Session) error
 		sess.RefreshSelfUModes()
 		sess.RefreshSelfUserHost()
 		sess.RefreshResumedChannelNames()
+		// Hydra: close slots the restore did not adopt, refill standbys.
+		s.driver.HydraAfterLiveReady(netID)
+		delete(s.resumePrimary, netID)
 		return nil
+	}
+	// Hydra slots of a network that is not resuming belong to no live
+	// session of ours; close them before dialing a new one. Boot only:
+	// the attach-time roster is stale once this brain runs sessions of
+	// its own (slot IDs are reused), hence consumed like resumedAtBoot.
+	if _, atBoot := s.resumePrimary[netID]; atBoot {
+		delete(s.resumePrimary, netID)
+		s.driver.CloseHydraSlots(netID, s.keeperClient.Networks)
 	}
 	if err := s.driver.Dial(netID, s.dialConfigForLocked(n), 0); err != nil {
 		delete(s.sess, n.Name)
@@ -941,6 +1050,18 @@ func (s *Server) dialNetworkLocked(n store.Network, sess *session.Session) error
 	}
 	s.log.Info("network started", "name", n.Name)
 	return nil
+}
+
+// HydraHandoff asks network name's hydra session to promote a standby
+// (attachID, or the server's choice when empty) and demote its primary.
+func (s *Server) HydraHandoff(name, attachID string) error {
+	s.mu.RLock()
+	sess := s.sess[name]
+	s.mu.RUnlock()
+	if sess == nil {
+		return fmt.Errorf("network %q is not running", name)
+	}
+	return s.driver.HydraHandoff(sess.NetworkID(), attachID)
 }
 
 // StopNetwork stops a running network uplink — the connection closes and
@@ -957,7 +1078,7 @@ func (s *Server) StopNetwork(name string) error {
 	if !ok {
 		return fmt.Errorf("network %q not running", name)
 	}
-	if err := s.driver.StopNetwork(sess.NetworkID()); err != nil {
+	if err := s.driver.StopNetworkWithQuit(sess.NetworkID(), s.quitLine(), 5*time.Second); err != nil {
 		return err
 	}
 	s.log.Info("network stopped", "name", name)
@@ -1024,7 +1145,7 @@ func (s *Server) ReconnectNetwork(name string) error {
 		s.driver.SetChannels(sess.NetworkID(), channelJoinsFor(chs))
 	}
 	s.driver.UpdateDialConfig(sess.NetworkID(), dialCfg)
-	if err := s.driver.Reconnect(sess.NetworkID()); err != nil {
+	if err := s.driver.ReconnectWithQuit(sess.NetworkID(), s.quitLine(), 5*time.Second); err != nil {
 		return err
 	}
 	s.log.Info("network reconnect requested", "name", name, "host", n.Host, "port", n.Port, "tls", n.TLS)

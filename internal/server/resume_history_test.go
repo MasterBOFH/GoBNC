@@ -59,6 +59,7 @@ func waitForHistoryCount(t *testing.T, st *store.Store, networkID int64, target 
 // one-Manager-per-Server shape can't provide.
 type resumeTestKeeper struct {
 	sockPath string
+	mgr      *keeper.Manager
 }
 
 func startResumeTestKeeper(t *testing.T) *resumeTestKeeper {
@@ -85,7 +86,7 @@ func startResumeTestKeeper(t *testing.T) *resumeTestKeeper {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	return &resumeTestKeeper{sockPath: sockPath}
+	return &resumeTestKeeper{sockPath: sockPath, mgr: mgr}
 }
 
 // attach simulates one brain (re)start against rk's persistent keeper —
@@ -123,12 +124,7 @@ func (rk *resumeTestKeeper) attach(t *testing.T, s *Server, nets []store.Network
 
 	s.keeperClient = client
 	s.driver = brain.NewDriver(client)
-	s.resumedAtBoot = make(map[keeper.NetworkID]bool, len(client.Networks))
-	for _, st := range client.Networks {
-		if st.State == keeper.Connected {
-			s.resumedAtBoot[st.ID] = true
-		}
-	}
+	s.noteKeeperRoster(client.Networks)
 
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	t.Cleanup(cancelRun)

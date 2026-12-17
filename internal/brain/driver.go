@@ -73,6 +73,18 @@ type NetworkConfig struct {
 	Username string
 	Realname string
 
+	// HydraStandbys is how many hydra standby connections to keep for this
+	// network (see hydra.go); 0 turns hydra off.
+	HydraStandbys int
+	// HydraServers, when set, replaces the network's HYDRA SERVERS advice
+	// as the servers standbys attach to (host:port, TLS as the primary's).
+	HydraServers []string
+
+	// ResumeToken is the uplink session's resume token as last persisted
+	// (see resume.go): presented with RESUME by the next registration
+	// unless this Driver already tracks a newer one.
+	ResumeToken string
+
 	// Name is a purely cosmetic display label for this network (e.g. the
 	// store.Network.Name a caller already has) — used only for raw-traffic
 	// log lines (see Driver.log's doc comment); Driver has no other notion
@@ -133,12 +145,13 @@ type Driver struct {
 	states          map[keeper.NetworkID]registration.State // presence = tracked
 	configs         map[keeper.NetworkID]NetworkConfig
 	channels        map[keeper.NetworkID][]ChannelJoin
-	dialConfigs     map[keeper.NetworkID]keeper.DialConfig             // last config passed to Dial; see Reconnect
-	epochs          map[keeper.NetworkID]uint64                        // current known epoch per network; see handleNetworkEvent
-	deadlines       map[keeper.NetworkID]*time.Timer                   // armed while registering; see armDeadline
-	currentNick     map[keeper.NetworkID]string                        // see nickrecovery.go
-	closeWaiters    map[keeper.NetworkID]chan keeper.CloseResultMsg    // see Reconnect
-	blobPushWaiters map[keeper.NetworkID]chan keeper.BlobPushResultMsg // see PushBlob
+	dialConfigs     map[keeper.NetworkID]keeper.DialConfig              // last config passed to Dial; see Reconnect
+	epochs          map[keeper.NetworkID]uint64                         // current known epoch per network; see handleNetworkEvent
+	deadlines       map[keeper.NetworkID]*time.Timer                    // armed while registering; see armDeadline
+	currentNick     map[keeper.NetworkID]string                         // see nickrecovery.go
+	closeWaiters    map[keeper.NetworkID]chan keeper.CloseResultMsg     // see Reconnect
+	quitWaiters     map[keeper.NetworkID]chan keeper.QuitCloseResultMsg // see ReconnectWithQuit
+	blobPushWaiters map[keeper.NetworkID]chan keeper.BlobPushResultMsg  // see PushBlob
 
 	// nickRecMu guards the maps below, separately from mu — matches
 	// internal/uplink's own separate nickRecMu, since nick-recovery state
@@ -156,6 +169,11 @@ type Driver struct {
 	backoff         map[keeper.NetworkID]time.Duration
 	reconnectTimers map[keeper.NetworkID]*time.Timer
 	stopped         map[keeper.NetworkID]bool
+	// resetOnDial marks a network whose auto-redial has been sent and
+	// whose registration.State must be reset to fresh when (and only
+	// when) that dial actually succeeds — see armReconnect for why the
+	// reset can't happen before the dial is sent.
+	resetOnDial map[keeper.NetworkID]bool
 
 	// keepMu guards idle-PING keepalive state, separately from mu for the
 	// same reason nickRecMu is — see keepalive.go.
@@ -183,6 +201,24 @@ type Driver struct {
 	// itself go through publishNetworkEvent/closeNetEvents under this mutex.
 	netEvMu     sync.Mutex
 	netEvClosed bool
+
+	// resumeMu guards the uplink resume tokens (resume.go): resumeTok is a
+	// logical network's session token, resumePend the token issued to its
+	// connection still registering. resumeStore persists them.
+	resumeMu    sync.Mutex
+	resumeTok   map[keeper.NetworkID]string
+	resumePend  map[keeper.NetworkID]string
+	resumeStore func(keeper.NetworkID, ResumeState)
+
+	// hydraMu guards hydra state (see hydra.go). Lock order: hydraMu may
+	// be held while taking mu, never the reverse.
+	hydraMu      sync.Mutex
+	hydra        map[keeper.NetworkID]*hydraNet
+	hydraOrphans map[keeper.NetworkID][]keeper.NetworkID
+	hydraEvents  chan HydraEvent
+	// hydraEvMu/hydraEvClosed: see publishHydra.
+	hydraEvMu     sync.Mutex
+	hydraEvClosed bool
 }
 
 // NewDriver wraps an already-attached, live-mode client. Call SendLiveReady
@@ -207,6 +243,7 @@ func NewDriver(client *keeper.AttachClient, opts ...DriverOption) *Driver {
 		deadlines:            make(map[keeper.NetworkID]*time.Timer),
 		currentNick:          make(map[keeper.NetworkID]string),
 		closeWaiters:         make(map[keeper.NetworkID]chan keeper.CloseResultMsg),
+		quitWaiters:          make(map[keeper.NetworkID]chan keeper.QuitCloseResultMsg),
 		blobPushWaiters:      make(map[keeper.NetworkID]chan keeper.BlobPushResultMsg),
 		nickRecStops:         make(map[keeper.NetworkID]chan struct{}),
 		isonPending:          make(map[keeper.NetworkID]bool),
@@ -216,6 +253,7 @@ func NewDriver(client *keeper.AttachClient, opts ...DriverOption) *Driver {
 		backoff:              make(map[keeper.NetworkID]time.Duration),
 		reconnectTimers:      make(map[keeper.NetworkID]*time.Timer),
 		stopped:              make(map[keeper.NetworkID]bool),
+		resetOnDial:          make(map[keeper.NetworkID]bool),
 		flood:                make(map[keeper.NetworkID]*floodState),
 		results:              make(chan Result, 16),
 		lines:                make(chan keeper.LineMsg, 8192),
@@ -224,6 +262,11 @@ func NewDriver(client *keeper.AttachClient, opts ...DriverOption) *Driver {
 		writeResults:         make(chan keeper.WriteResultMsg, 16),
 		quitCloseResults:     make(chan keeper.QuitCloseResultMsg, 16),
 		netEvents:            make(chan keeper.NetworkEventMsg, 16),
+		resumeTok:            make(map[keeper.NetworkID]string),
+		resumePend:           make(map[keeper.NetworkID]string),
+		hydra:                make(map[keeper.NetworkID]*hydraNet),
+		hydraOrphans:         make(map[keeper.NetworkID][]keeper.NetworkID),
+		hydraEvents:          make(chan HydraEvent, 64),
 	}
 	for _, opt := range opts {
 		opt(d)
@@ -256,6 +299,10 @@ func (d *Driver) WriteResults() <-chan keeper.WriteResultMsg         { return d.
 func (d *Driver) QuitCloseResults() <-chan keeper.QuitCloseResultMsg { return d.quitCloseResults }
 func (d *Driver) NetworkEvents() <-chan keeper.NetworkEventMsg       { return d.netEvents }
 
+// HydraEvents publishes hydra state changes the server must act on (see
+// HydraEventKind). Closed when Run returns.
+func (d *Driver) HydraEvents() <-chan HydraEvent { return d.hydraEvents }
+
 // QuitNetwork deliberately disconnects from network: it asks the keeper
 // (via QuitCloseRequest) to write a final line — reason wrapped as
 // "QUIT :reason", or bare "QUIT" if reason is empty — with a bounded
@@ -278,7 +325,13 @@ func (d *Driver) QuitNetwork(id keeper.NetworkID, reason string, timeout time.Du
 	if reason != "" {
 		line += " :" + reason
 	}
-	return d.client.SendQuitClose(id, line, timeout)
+	// QUIT ends the session for good: its resume token is worthless now.
+	d.ClearResume(id)
+	err := d.client.SendQuitClose(d.wire(id), line, timeout)
+	// QUIT on the primary ends the hydra session; the server detaches
+	// every standby itself, but close them here too and stop refilling.
+	d.hydraReset(id, true)
+	return err
 }
 
 // SetChannels sets the channels Driver auto-joins for id the moment its
@@ -340,10 +393,13 @@ func (d *Driver) joinChannels(id keeper.NetworkID) {
 // store, not available yet — until then, simply don't call RegisterNetwork
 // for a network you're only resuming.
 func (d *Driver) RegisterNetwork(id keeper.NetworkID, cfg NetworkConfig) {
+	d.hydraSetTarget(id, cfg.HydraStandbys, cfg.HydraServers)
+	d.seedResume(id, cfg)
 	d.mu.Lock()
 	d.configs[id] = cfg
 	d.resetStateLocked(id, cfg)
 	d.mu.Unlock()
+	d.hydraConfigure(id, cfg.HydraStandbys, cfg.HydraServers)
 }
 
 // RegisterResumedNetwork is RegisterNetwork's counterpart for a network the
@@ -372,10 +428,12 @@ func (d *Driver) RegisterNetwork(id keeper.NetworkID, cfg NetworkConfig) {
 // corrects Driver's assumption; this method only stops the resend/
 // re-registration hazard, it does not restore full pre-restart state.
 func (d *Driver) RegisterResumedNetwork(id keeper.NetworkID, cfg NetworkConfig) {
+	d.hydraSetTarget(id, cfg.HydraStandbys, cfg.HydraServers) // refills after LiveReady: HydraAfterLiveReady
+	d.seedResume(id, cfg)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.configs[id] = cfg
-	state := registration.New(cfg.PrimaryNick, cfg.AltNick, cfg.NickRecovery, cfg.SASL)
+	state := newRegState(cfg)
 	state.Phase = registration.PhaseComplete
 	state.GotWelcome = true
 	d.states[id] = state
@@ -395,6 +453,14 @@ func (d *Driver) RegisterResumedNetwork(id keeper.NetworkID, cfg NetworkConfig) 
 	// place a live EventConnected would for a fresh dial.
 	d.noteRX(id)
 	d.startKeepaliveIfNeeded(id)
+}
+
+// newRegState is registration.New for cfg, with the hydra capability
+// requested when the network has standbys configured.
+func newRegState(cfg NetworkConfig) registration.State {
+	st := registration.New(cfg.PrimaryNick, cfg.AltNick, cfg.NickRecovery, cfg.SASL)
+	st.Hydra = cfg.HydraStandbys > 0
+	return st
 }
 
 // peerLabel returns id's display name (see NetworkConfig.Name) for a log
@@ -418,8 +484,12 @@ func (d *Driver) peerLabel(id keeper.NetworkID) string {
 // instrumenting once, matching connio.Conn.WriteLine's old role as the
 // single write choke point for internal/uplink.
 func (d *Driver) sendLine(id keeper.NetworkID, line string) error {
+	if d.hydraQueue(id, line) {
+		return nil // held until a standby takes over; see hydra.go
+	}
 	gobnclog.IRC(d.log, d.peerLabel(id), ">>", line)
-	return d.client.SendWrite(id, line)
+	d.hydraNoteSent(id, line) // resent after a takeover if never echoed
+	return d.client.SendWrite(d.wire(id), line)
 }
 
 // UpdateNetworkConfig replaces id's stored NetworkConfig for future
@@ -436,6 +506,7 @@ func (d *Driver) UpdateNetworkConfig(id keeper.NetworkID, cfg NetworkConfig) {
 	d.mu.Lock()
 	d.configs[id] = cfg
 	d.mu.Unlock()
+	d.hydraConfigure(id, cfg.HydraStandbys, cfg.HydraServers)
 	if cfg.NickRecovery {
 		d.startNickRecoveryIfNeeded(id)
 	} else {
@@ -449,7 +520,9 @@ func (d *Driver) UpdateNetworkConfig(id keeper.NetworkID, cfg NetworkConfig) {
 // treatment a first-time registration does; the difference is only where
 // cfg comes from). Caller must hold d.mu.
 func (d *Driver) resetStateLocked(id keeper.NetworkID, cfg NetworkConfig) {
-	d.states[id] = registration.New(cfg.PrimaryNick, cfg.AltNick, cfg.NickRecovery, cfg.SASL)
+	st := newRegState(cfg)
+	st.ResumeTokens = d.resumeCandidates(id) // resumeMu nests inside mu
+	d.states[id] = st
 	delete(d.currentNick, id)
 	if t, ok := d.deadlines[id]; ok {
 		t.Stop()
@@ -475,7 +548,8 @@ func (d *Driver) Dial(id keeper.NetworkID, cfg keeper.DialConfig, fromSeq uint64
 	d.dialConfigs[id] = cfg
 	d.mu.Unlock()
 	d.clearStopped(id)
-	return d.client.SendDial(id, cfg, fromSeq)
+	d.hydraReset(id, false)
+	return d.client.SendDial(d.wire(id), cfg, fromSeq)
 }
 
 // UpdateDialConfig records cfg as id's DialConfig for the next
@@ -551,8 +625,11 @@ func (d *Driver) Reconnect(id keeper.NetworkID) error {
 	d.closeWaiters[id] = waiter
 	d.mu.Unlock()
 	d.clearStopped(id)
+	// A forced reconnect starts a new session: standbys of the old one
+	// are closed first, so the primary's close cannot promote one.
+	d.hydraReset(id, false)
 
-	if err := d.client.SendClose(id); err != nil {
+	if err := d.client.SendClose(d.wire(id)); err != nil {
 		d.mu.Lock()
 		delete(d.closeWaiters, id)
 		d.mu.Unlock()
@@ -572,7 +649,71 @@ func (d *Driver) Reconnect(id keeper.NetworkID) error {
 		return fmt.Errorf("brain: Reconnect: network %d: no CloseResult within %s", id, closeConfirmTimeout)
 	}
 
-	return d.client.SendDial(id, dialCfg, 0)
+	return d.client.SendDial(d.wire(id), dialCfg, 0)
+}
+
+// ReconnectWithQuit is Reconnect for an operator's explicit reconnect: the
+// current session is ended with quitLine ("QUIT :…", written before the
+// close, bounded by timeout) instead of a bare close, and its resume token
+// is dropped, so the redial registers a new session. A bare close would
+// leave a server that supports resume holding the old session (and its
+// nick), and the redial would quietly resume it — not what an explicit
+// reconnect, typically made to apply new settings, asks for.
+func (d *Driver) ReconnectWithQuit(id keeper.NetworkID, quitLine string, timeout time.Duration) error {
+	d.mu.Lock()
+	dialCfg, ok := d.dialConfigs[id]
+	if !ok {
+		d.mu.Unlock()
+		return fmt.Errorf("brain: Reconnect: network %d has no recorded DialConfig (never Dial'd through Driver)", id)
+	}
+	netCfg, ok := d.configs[id]
+	if !ok {
+		d.mu.Unlock()
+		return fmt.Errorf("brain: Reconnect: network %d was never registered (RegisterNetwork was never called)", id)
+	}
+	d.mu.Unlock()
+	d.ClearResume(id)
+	d.mu.Lock()
+	d.resetStateLocked(id, netCfg) // after ClearResume: presents no token
+	d.epochs[id]++
+	waiter := make(chan keeper.QuitCloseResultMsg, 1)
+	d.quitWaiters[id] = waiter
+	d.mu.Unlock()
+	d.clearStopped(id)
+	d.hydraReset(id, false)
+	if quitLine == "" {
+		quitLine = "QUIT"
+	}
+	if err := d.client.SendQuitClose(d.wire(id), quitLine, timeout); err != nil {
+		d.mu.Lock()
+		delete(d.quitWaiters, id)
+		d.mu.Unlock()
+		return err
+	}
+	select {
+	case <-waiter:
+		// As for Reconnect's CloseResult: done either way, a Dial is safe.
+	case <-time.After(closeConfirmTimeout + timeout):
+		d.mu.Lock()
+		delete(d.quitWaiters, id)
+		d.mu.Unlock()
+		return fmt.Errorf("brain: Reconnect: network %d: no QuitCloseResult within %s", id, closeConfirmTimeout+timeout)
+	}
+	return d.client.SendDial(d.wire(id), dialCfg, 0)
+}
+
+// notifyQuitCloseWaiter delivers a QuitCloseResult to a ReconnectWithQuit
+// waiting on it; see notifyCloseWaiter.
+func (d *Driver) notifyQuitCloseWaiter(res keeper.QuitCloseResultMsg) {
+	d.mu.Lock()
+	waiter, ok := d.quitWaiters[res.Network]
+	if ok {
+		delete(d.quitWaiters, res.Network)
+	}
+	d.mu.Unlock()
+	if ok {
+		waiter <- res
+	}
 }
 
 // closeConfirmTimeout bounds Reconnect's wait for CloseResult. Close is a
@@ -615,12 +756,38 @@ const blobPushConfirmTimeout = 5 * time.Second
 // between the two: one goroutine, push-then-return, ack-after-return, in
 // that order, every time.
 func (d *Driver) PushBlob(id keeper.NetworkID, key string, mode keeper.BlobMode, value []byte) error {
+	if err := d.pushBlobWire(id, key, mode, value); err != nil {
+		return err
+	}
+	d.hydraMirrorBlob(id, key, mode, value)
+	return nil
+}
+
+// pushBlobWire is PushBlob without recording the push in the hydra blob
+// mirror (RepublishBlob replays the mirror through here).
+//
+// With hydra the push goes to every live connection of the session — the
+// primary and each standby (hydraBlobTargets) — so that a brain resumed
+// after the primary was lost still finds the session's state on a standby.
+func (d *Driver) pushBlobWire(id keeper.NetworkID, key string, mode keeper.BlobMode, value []byte) error {
+	var firstErr error
+	for _, target := range d.hydraBlobTargets(id) {
+		if err := d.pushBlobTo(id, target, key, mode, value); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// pushBlobTo pushes one entry to keeper network target on behalf of
+// logical network id (whose waiter its result answers) and waits for it.
+func (d *Driver) pushBlobTo(id, target keeper.NetworkID, key string, mode keeper.BlobMode, value []byte) error {
 	waiter := make(chan keeper.BlobPushResultMsg, 1)
 	d.mu.Lock()
 	d.blobPushWaiters[id] = waiter
 	d.mu.Unlock()
 
-	if err := d.client.SendBlobPush(id, key, mode, value); err != nil {
+	if err := d.client.SendBlobPush(target, key, mode, value); err != nil {
 		d.mu.Lock()
 		delete(d.blobPushWaiters, id)
 		d.mu.Unlock()
@@ -662,8 +829,12 @@ func (d *Driver) notifyBlobPushWaiter(res keeper.BlobPushResultMsg) {
 // triggered has already completed (PushBlob already blocks for exactly
 // that reason) — calling it any earlier reopens the gap the ordering
 // requirement exists to close.
+//
+// For a network with hydra state, seq is the slot-namespaced seq Lines()
+// published (see hydra.go) and is acknowledged on the slot it came from.
 func (d *Driver) AckSeq(id keeper.NetworkID, seq uint64) error {
-	return d.client.SendSeqAck(id, seq)
+	k, raw := decodeSlotSeq(seq)
+	return d.client.SendSeqAck(HydraSlotID(id, k), raw)
 }
 
 // StartRegistration sends the opening CAP LS/NICK/USER lines for a tracked
@@ -759,7 +930,7 @@ func (d *Driver) failRegistration(id keeper.NetworkID, err error) {
 		return
 	}
 	trySendResult(d.results, Result{Network: id, State: s})
-	_ = d.client.SendClose(id)
+	_ = d.client.SendClose(d.wire(id))
 }
 
 // failStateLocked moves id's State to PhaseFailed with err and disarms its
@@ -817,6 +988,7 @@ func (d *Driver) Run(ctx context.Context) error {
 	defer close(d.writeResults)
 	defer close(d.quitCloseResults)
 	defer d.closeNetEvents()
+	defer d.closeHydraEvents()
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -828,11 +1000,19 @@ func (d *Driver) Run(ctx context.Context) error {
 		}
 		switch {
 		case ev.Line != nil:
-			d.handleLine(*ev.Line)
+			if !d.hydraLine(*ev.Line) {
+				d.handleLine(*ev.Line)
+			}
 		case ev.DialResult != nil:
+			dr, ok := d.hydraDialResult(*ev.DialResult)
+			if !ok {
+				continue
+			}
+			ev.DialResult = &dr
 			if ev.DialResult.OK {
 				d.recordEpoch(ev.DialResult.Network, ev.DialResult.Epoch)
 				d.resetBackoff(ev.DialResult.Network)
+				d.applyPendingReset(ev.DialResult.Network)
 				// EventConnected is published by Keeper.Dial before the
 				// listener subscribes fan-in, so this brain typically
 				// never sees it for a fresh dial. DialResult.OK is the
@@ -840,28 +1020,60 @@ func (d *Driver) Run(ctx context.Context) error {
 				// loop here.
 				d.noteRX(ev.DialResult.Network)
 				d.startKeepaliveIfNeeded(ev.DialResult.Network)
+			} else if ev.DialResult.Error == keeper.ErrAlreadyConnected.Error() {
+				// The network's uplink is live — this dial was redundant
+				// (a late failure result for an attempt a newer, successful
+				// dial already superseded arming a redial; an operator
+				// re-dialling a connected network), not evidence of a
+				// dead link. Arming a redial here is what produced a
+				// self-sustaining loop seen live: every retry fails the
+				// same way, re-arms, and (before applyPendingReset moved
+				// the reset to dial success) reset the live network's
+				// registration State each time round.
+				d.clearPendingReset(ev.DialResult.Network)
+				if d.log != nil {
+					d.log.Debug("dial refused: network already connected; not arming redial", "network", ev.DialResult.Network)
+				}
 			} else {
 				d.armReconnect(ev.DialResult.Network)
 			}
 			trySendDialResult(d.dialResults, *ev.DialResult)
 		case ev.CloseResult != nil:
+			id, ok := d.hydraRelabel(ev.CloseResult.Network)
+			if !ok {
+				continue
+			}
+			ev.CloseResult.Network = id
 			d.notifyCloseWaiter(*ev.CloseResult)
 			trySendCloseResult(d.closeResults, *ev.CloseResult)
 		case ev.WriteResult != nil:
+			id, ok := d.hydraRelabel(ev.WriteResult.Network)
+			if !ok {
+				continue
+			}
+			ev.WriteResult.Network = id
 			if ev.WriteResult.Refused {
 				d.clearFloodQueue(ev.WriteResult.Network)
 			}
 			trySendWriteResult(d.writeResults, *ev.WriteResult)
 		case ev.QuitCloseResult != nil:
+			id, ok := d.hydraRelabel(ev.QuitCloseResult.Network)
+			if !ok {
+				continue
+			}
+			ev.QuitCloseResult.Network = id
+			d.notifyQuitCloseWaiter(*ev.QuitCloseResult)
 			trySendQuitCloseResult(d.quitCloseResults, *ev.QuitCloseResult)
 		case ev.BlobPushResult != nil:
+			// Every blob push is made by PushBlob for the logical network,
+			// to whichever slot was primary at that moment (see hydra.go);
+			// the primary may have changed before the result arrives, so
+			// any slot's result answers the logical network's waiter —
+			// otherwise PushBlob stalls the demux for its full timeout.
+			ev.BlobPushResult.Network, _ = LogicalNetwork(ev.BlobPushResult.Network)
 			d.notifyBlobPushWaiter(*ev.BlobPushResult)
 		case ev.NetworkEvent != nil:
-			if ev.NetworkEvent.Kind == keeper.EventConnected {
-				d.recordEpoch(ev.NetworkEvent.Network, ev.NetworkEvent.Epoch)
-			}
-			d.handleNetworkEvent(*ev.NetworkEvent)
-			d.publishNetworkEvent(*ev.NetworkEvent)
+			d.dispatchNetworkEvent(*ev.NetworkEvent)
 		}
 	}
 }
@@ -911,6 +1123,9 @@ func (d *Driver) handleLine(line keeper.LineMsg) {
 	var newState registration.State
 	var actions []registration.Action
 	if state.Phase == registration.PhaseComplete {
+		d.resumeLine(line.Network, msg)
+	}
+	if state.Phase == registration.PhaseComplete {
 		newState, actions = registration.StepPost(state, registration.Input{Msg: msg})
 	} else {
 		newState, actions = registration.Step(state, registration.Input{Msg: msg})
@@ -935,12 +1150,21 @@ func (d *Driver) handleLine(line keeper.LineMsg) {
 		switch a.Kind {
 		case registration.ActionSend:
 			_ = d.sendLine(line.Network, a.Line) // best-effort; a write failure surfaces as a later WriteResult or a dead connection
+		case registration.ActionResumeToken:
+			d.resumeAction(line.Network, a)
 		case registration.ActionRegistered:
 			d.disarmDeadline(line.Network)
 			d.setCurrentNick(line.Network, newState.Nick)
+			d.resumeAction(line.Network, a)
 			trySendResult(d.results, Result{Network: line.Network, State: newState})
-			d.joinChannels(line.Network)
+			// A resumed session is still in its channels (the server
+			// replays them); auto-joining on top could rejoin a channel
+			// the user left on the old connection.
+			if !a.Resumed {
+				d.joinChannels(line.Network)
+			}
 			d.startNickRecoveryIfNeeded(line.Network)
+			d.hydraRegistered(line.Network, newState)
 		case registration.ActionFailed:
 			d.disarmDeadline(line.Network)
 			trySendResult(d.results, Result{Network: line.Network, State: newState})
@@ -950,7 +1174,7 @@ func (d *Driver) handleLine(line keeper.LineMsg) {
 			// redial, same treatment failRegistration's other callers
 			// give a still-live connection. See failRegistration's doc
 			// comment for why this doesn't happen on its own otherwise.
-			_ = d.client.SendClose(line.Network)
+			_ = d.client.SendClose(d.wire(line.Network))
 			d.armReconnect(line.Network)
 		}
 	}
@@ -1017,6 +1241,22 @@ func (d *Driver) handleNetworkEvent(ev keeper.NetworkEventMsg) {
 		trySendResult(d.results, Result{Network: ev.Network, State: s})
 	}
 	d.armReconnectForEpoch(ev.Network, current)
+}
+
+// dispatchNetworkEvent is the one path a keeper network event (or the
+// keepalive's synthesized one, which carries the keeper ID of the
+// connection it closed) takes into Driver: hydra routing first, then the
+// logical network's own handling and republish.
+func (d *Driver) dispatchNetworkEvent(raw keeper.NetworkEventMsg) {
+	ev, ok := d.hydraNetworkEvent(raw)
+	if !ok {
+		return
+	}
+	if ev.Kind == keeper.EventConnected {
+		d.recordEpoch(ev.Network, ev.Epoch)
+	}
+	d.handleNetworkEvent(ev)
+	d.publishNetworkEvent(ev)
 }
 
 // recordEpoch remembers id's current epoch, taking the higher of what's

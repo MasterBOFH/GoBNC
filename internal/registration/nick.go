@@ -28,6 +28,16 @@ func stepNickError(s State, in Input) (State, []Action) {
 		return s, nil
 	}
 
+	// A pending resume makes a collision expected and harmless: the old
+	// session still holds our nick, and RESUME SUCCESS hands it back.
+	// Advancing the ladder here (NICK nick_) would rename the connection
+	// that is about to become the session. Remember the error in case the
+	// resume is ruled out (ruleOutResume) and keep registering meanwhile.
+	if resumePossible(s) {
+		s.pendingNickErr = resumeFailErr(msg.Command, msg.Params)
+		return s, nil
+	}
+
 	bad := msg.Param(1)
 	next, ok := nextLadderNick(s, bad)
 	if !ok {

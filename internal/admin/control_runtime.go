@@ -37,6 +37,21 @@ func (r ControlRuntime) ReconnectNetwork(name string) error {
 	return nil
 }
 
+func (r ControlRuntime) HydraHandoff(name, attachID string) error {
+	line := control.CmdHydraHandoff + " " + name
+	if attachID != "" {
+		line += " " + attachID
+	}
+	ok, err := control.TryNotify(r.Socket, line)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("daemon not running (no control socket at %s)", r.Socket)
+	}
+	return nil
+}
+
 func (r ControlRuntime) Rehash() error {
 	ok, err := control.TryNotify(r.Socket, control.CmdRehash)
 	if err != nil {
