@@ -42,8 +42,9 @@
   // Raised high by default so reconnect/catch-up bursts are not rejected early.
   "max_flood_queue": 16384,
 
-  // Max PRIVMSG/NOTICE lines replayed per channel/query on legacy attach (0 = unlimited).
-  "legacy_playback_max": 50000,
+  // Max PRIVMSG/NOTICE lines replayed per channel/query on legacy attach: the
+  // newest ones; older lines are skipped (0 = unlimited).
+  "legacy_playback_max": 500,
 
   // Max lines per CHATHISTORY query; advertised as ISUPPORT CHATHISTORY=N (default 100).
   // Not the same as legacy_playback_max (attach backlog for non-CHATHISTORY clients).

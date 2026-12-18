@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -278,7 +279,12 @@ func TestLegacyPlaybackHorizonSkipsAncient(t *testing.T) {
 	}
 }
 
-func TestLegacyPlaybackPartialBurstResumes(t *testing.T) {
+// TestLegacyPlaybackCapKeepsNewest: legacy_playback_max is a per-buffer
+// limit on what a client without CHATHISTORY is sent, keeping the newest
+// lines. The older lines are skipped for good, not paged out over later
+// attaches (which replayed months of log to a client back after a long
+// absence).
+func TestLegacyPlaybackCapKeepsNewest(t *testing.T) {
 	db, hist, id := openLegacyFixture(t)
 	hist.SetLegacyPlaybackMax(2)
 	t.Cleanup(func() { hist.SetLegacyPlaybackMax(history.DefaultLegacyPlaybackMax) })
@@ -291,18 +297,19 @@ func TestLegacyPlaybackPartialBurstResumes(t *testing.T) {
 
 	a := &fakeDL{id: "a", caps: map[string]bool{}}
 	_ = s.Attach(a)
-	if got := countCmds(a.sent, "PRIVMSG"); got != 2 {
-		t.Fatalf("first burst want 2, got %d", got)
+	var got []string
+	for _, m := range a.sent {
+		if m.Command == "PRIVMSG" {
+			got = append(got, m.Params[1])
+		}
+	}
+	if strings.Join(got, ",") != "m3,m4" {
+		t.Fatalf("first attach: want the newest 2 [m3 m4], got %v", got)
 	}
 	b := &fakeDL{id: "b", caps: map[string]bool{}}
 	_ = s.Attach(b)
-	if got := countCmds(b.sent, "PRIVMSG"); got != 2 {
-		t.Fatalf("second burst want next 2, got %d", got)
-	}
-	c := &fakeDL{id: "c", caps: map[string]bool{}}
-	_ = s.Attach(c)
-	if got := countCmds(c.sent, "PRIVMSG"); got != 1 {
-		t.Fatalf("third burst want last 1, got %d", got)
+	if got := countCmds(b.sent, "PRIVMSG"); got != 0 {
+		t.Fatalf("second attach: the skipped older lines must not follow, got %d", got)
 	}
 }
 

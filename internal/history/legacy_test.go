@@ -68,6 +68,11 @@ func TestQueryLegacyAfterUnlimited(t *testing.T) {
 	if err != nil || len(capped) != 2 {
 		t.Fatalf("capped: %d %v", len(capped), err)
 	}
+	// The cap keeps the newest lines, oldest-first: a client back after a
+	// long absence gets the end of the buffer, not its distant past.
+	if !capped[0].Time.Equal(t0.Add(3*time.Minute)) || !capped[1].Time.Equal(t0.Add(4*time.Minute)) {
+		t.Fatalf("capped: want the newest 2 (minutes 3, 4), got %v, %v", capped[0].Time.Sub(t0), capped[1].Time.Sub(t0))
+	}
 	h.SetLegacyPlaybackMax(0)
 	all, err := h.QueryLegacyAfter(ctx, id, "#c", t0.Add(-time.Minute))
 	if err != nil || len(all) != 5 {

@@ -10,7 +10,7 @@ import (
 )
 
 // DefaultLegacyPlaybackMax matches config.DefaultLegacyPlaybackMax.
-const DefaultLegacyPlaybackMax = 50000
+const DefaultLegacyPlaybackMax = 500
 
 // LegacyPlaybackHorizon is used when no playback cursor exists yet.
 // Overridable in tests.
@@ -21,7 +21,9 @@ var LegacyCommands = []string{"PRIVMSG", "NOTICE"}
 
 // QueryLegacyAfter returns PRIVMSG/NOTICE after `after`, oldest-first.
 // Events (JOIN/PART/…) and TAGMSG are never included. No CHATHISTORY batching.
-// If legacyPlaybackMax is 0, results are unlimited; otherwise capped at that many lines.
+// If legacyPlaybackMax is 0, results are unlimited; otherwise only the newest
+// legacyPlaybackMax lines are returned and anything older is skipped, so a
+// client back after months gets the end of each buffer, not months of it.
 func (h *Store) QueryLegacyAfter(ctx context.Context, networkID int64, target string, after time.Time) ([]store.Message, error) {
 	if h == nil || h.db == nil {
 		return nil, nil
@@ -38,6 +40,7 @@ func (h *Store) QueryLegacyAfter(ctx context.Context, networkID int64, target st
 		Target:    target,
 		After:     &after,
 		Limit:     limit,
+		Latest:    true, // newest Limit lines after `after`
 		Commands:  append([]string(nil), LegacyCommands...),
 	}
 	return h.db.QueryMessages(ctx, q)

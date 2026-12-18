@@ -24,8 +24,9 @@ const DefaultMaxClients = 32
 // Sized for reconnect / catch-up bursts; 0 disables the cap.
 const DefaultMaxFloodQueue = 16384
 
-// DefaultLegacyPlaybackMax is the default max PRIVMSG/NOTICE lines per target on attach.
-const DefaultLegacyPlaybackMax = 50000
+// DefaultLegacyPlaybackMax is the default max PRIVMSG/NOTICE lines per target on attach
+// (the newest ones; older lines are skipped).
+const DefaultLegacyPlaybackMax = 500
 
 // DefaultChatHistoryMax is the default max lines per CHATHISTORY query (ISUPPORT CHATHISTORY=N).
 const DefaultChatHistoryMax = 100
