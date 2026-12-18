@@ -49,8 +49,9 @@ type testUplink struct {
 // DNS name instead of using the override at all (found by hand: every
 // e2e test in this file failed with a real DNS lookup error on the
 // placeholder host before this was switched to a real TCP listener).
-// Registration is NOT started automatically — call StartRegistration once
-// the caller is ready (mirrors brain.Driver's own contract).
+// Registration starts automatically: the pump calls StartRegistration when
+// the dial succeeds, so a test must not call it again (a second call sends
+// another CAP LS/NICK/USER).
 func newTestUplink(t *testing.T, sess *Session, netCfg store.Network, host string, port int) *testUplink {
 	t.Helper()
 	mgr := keeper.NewManager(1<<20, 4096, nil)

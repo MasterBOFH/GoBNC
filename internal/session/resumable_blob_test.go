@@ -59,10 +59,10 @@ func TestResumableKeyFollowsCapACKAndDEL(t *testing.T) {
 		write(":srv 376 me :End of MOTD")
 		done <- nil
 	}()
+	// newTestUplink's pump starts registration once the dial succeeds;
+	// starting it here as well sent a second CAP LS/NICK/USER when the
+	// dial won the race.
 	tu := newTestUplink(t, s, netCfg, host, port)
-	if err := tu.driver.StartRegistration(tu.netID); err != nil {
-		t.Fatal(err)
-	}
 	if err := <-done; err != nil {
 		t.Fatal("script:", err)
 	}
