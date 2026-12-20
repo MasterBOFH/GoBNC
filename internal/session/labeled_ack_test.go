@@ -92,3 +92,31 @@ func TestSelfEchoACKNotSentWithoutClientLabel(t *testing.T) {
 		t.Fatalf("self-echo ACK to client without labeled-response: %+v", plain.sent)
 	}
 }
+
+// TestUplinkLabelNeverReachesClients: the label on an uplink reply is
+// GoBNC's own (L1, L2, …). A client gets its own label back or none, never
+// the bouncer's, whether or not it negotiated labeled-response.
+func TestUplinkLabelNeverReachesClients(t *testing.T) {
+	s, plain, lr := ackSession(t)
+	whois := func(d *fakeDL, clientLabel string) {
+		up, _, _ := s.tracker.Begin(BeginOpts{Client: d.ID(), Cmd: "WHOIS", ClientLabel: clientLabel, PreferLabel: true})
+		s.HandleMessage(irc.Message{Tags: map[string]string{"label": up}, Source: "srv", Command: "311", Params: []string{"me", "bob", "u", "h", "*", "Bob"}})
+	}
+	last := func(d *fakeDL) irc.Message {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.sent[len(d.sent)-1]
+	}
+	whois(plain, "")
+	if l, ok := last(plain).Tag("label"); ok {
+		t.Fatalf("client without labeled-response got label %q", l)
+	}
+	whois(lr, "")
+	if l, ok := last(lr).Tag("label"); ok {
+		t.Fatalf("client that sent no label got label %q", l)
+	}
+	whois(lr, "mine")
+	if l, _ := last(lr).Tag("label"); l != "mine" {
+		t.Fatalf("labeling client: label %q want mine", l)
+	}
+}

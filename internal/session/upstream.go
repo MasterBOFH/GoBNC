@@ -1389,6 +1389,9 @@ func ackDeliverable(d Downlink, clientLabel string) bool {
 func (s *Session) rewriteFor(d Downlink, msg irc.Message) irc.Message {
 	out := msg
 	out.Tags = msg.CopyTags()
+	// A label on an uplink line is GoBNC's own (see toUplink): never a
+	// client's. Callers that owe a client its label set it afterwards.
+	delete(out.Tags, "label")
 	if !s.clientAccepts(d, out) {
 		out.Command = ""
 		return out
