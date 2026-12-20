@@ -947,14 +947,12 @@ func (s *Session) HandleMessage(msg irc.Message) {
 			s.mu.RLock()
 			d, have := s.downlinks[pending.Client]
 			s.mu.RUnlock()
-			if have {
+			if have && ackDeliverable(d, pending.Label) {
 				out := s.rewriteFor(d, msg)
-				if pending.Label != "" && d.HasCap("labeled-response") {
-					if out.Tags == nil {
-						out.Tags = map[string]string{}
-					}
-					out.Tags["label"] = pending.Label
+				if out.Tags == nil {
+					out.Tags = map[string]string{}
 				}
+				out.Tags["label"] = pending.Label
 				_ = d.Send(out)
 			}
 			return
@@ -1009,6 +1007,9 @@ func (s *Session) HandleMessage(msg irc.Message) {
 			if !ok {
 				continue
 			}
+			if msg.Command == "ACK" && !ackDeliverable(d, dest.EchoLabel) {
+				continue
+			}
 			out := s.rewriteFor(d, msg)
 			if out.Command == "354" && len(out.Params) > 1 {
 				// Copy params: coalesced dests share msg's backing array.
@@ -1051,6 +1052,11 @@ func (s *Session) HandleMessage(msg irc.Message) {
 	// correlated to a client-issued WHO/WHOX; an unmatched one (e.g. the
 	// requester disconnected before the reply arrived) is never broadcast.
 	if unmatchedWho {
+		return
+	}
+	// An ACK whose label matches no client request (expired, or one GoBNC
+	// sent itself) answers nobody's command: never broadcast it.
+	if msg.Command == "ACK" {
 		return
 	}
 	s.mu.RLock()
@@ -1362,6 +1368,15 @@ func (s *Session) historyTargets(msg irc.Message) []string {
 
 func isChannelName(s string) bool {
 	return len(s) > 0 && (s[0] == '#' || s[0] == '&' || s[0] == '+' || s[0] == '!')
+}
+
+// ackDeliverable reports whether an uplink ACK may go to d: an ACK only ever
+// answers a command the client itself labeled, so d must have negotiated
+// labeled-response and its request must have carried a label (clientLabel).
+// GoBNC labels uplink requests whenever the uplink has labeled-response, so
+// an ACK can come back for a client that did neither.
+func ackDeliverable(d Downlink, clientLabel string) bool {
+	return clientLabel != "" && d.HasCap("labeled-response")
 }
 
 // rewriteFor adjusts an upstream message for a client's negotiated caps.
