@@ -68,6 +68,10 @@ type NetworkEvent struct {
 	// Time is when a state change (Change == ChangeState) happened, as stored in the Server
 	// buffer's State row for it (RFC 3339 nano, UTC); empty when no row was stored.
 	Time string `json:"time,omitempty"`
+	// Message is why, for a state change to NetDisconnected: the reason the uplink went down or
+	// the connection attempt failed (a refused connect, a certificate the server's name does not
+	// match, ...), the same text as its State row's message; empty when none is known.
+	Message string `json:"message,omitempty"`
 }
 
 // --- events ---

@@ -345,8 +345,12 @@ for IRC clients, which the module API cannot name.
 Events (brain → module):
 
 - `ready {}` once after `SendLiveReady` (also reflected in `hello`'s `ready`).
-- `network {"network","name","state","nick","change"}` with `change` ∈ `"added"`, `"removed"`,
-  `"config"`, `"state"`.
+- `network {"network","name","state","nick","change","time"?,"message"?}` with `change` ∈
+  `"added"`, `"removed"`, `"config"`, `"state"`. For a `"state"` change, `time` is the instant of
+  the Server buffer's State row for it (when one was stored) and `message`, for `"disconnected"`,
+  why: the uplink's reason for a drop, or the error of a connection attempt that failed (a dial
+  that never connected — refused, DNS, a TLS certificate the server's address does not match —
+  is a change to `"disconnected"` too, once per outage).
 - `line {"network","seq","kind","raw","msgid","time","source","nick","self","label"?,
   "buffers": [{"name","key","id"?}]}` — `seq`: per-network uint64 counter, +1 per emitted event,
   reset on brain start. `kind` ∈ `message` (PRIVMSG, incl. CTCP ACTION), `notice`, `ctcp` (PRIVMSG
@@ -358,7 +362,10 @@ Events (brain → module):
   history.activity does not count server-sourced ones as unread); QUIT/NICK/AWAY/ACCOUNT/CHGHOST/SETNAME list every channel the user
   shared with us before the change plus their query buffer if one exists in history (for a NICK
   whose copy was stored for the query, the query under the new nick, with that copy's id); `id` present
-  when that buffer stored the line (numerics and `ERROR` are not stored, so have none). `self` true when the source is us. `label` present on the echo
+  when that buffer stored the line (numerics and `ERROR` are not stored, so have none — except
+  the lines before registration completes: the server's notices, the burst's numerics, nick errors
+  and an `ERROR` are the Server buffer's module-only rows and emitted as lines of `Server` with that
+  row's id). `self` true when the source is us. `label` present on the echo
   of a module's own `send.line`. Solicited replies routed by `RequestTracker` to a specific client
   emit **no** `line` event (they go to the asker only, as `client_line` for a virtual client).
 - `client_line {"network","client","raw"}` — anything `Session` sent to that virtual client.

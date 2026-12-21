@@ -63,6 +63,7 @@ var DesiredCaps = []string{
 func (s *Session) HandleLine(raw []byte, seq uint64) {
 	s.mu.Lock()
 	s.lineSeq = seq
+	s.uplinkLive = true
 	reconnecting := s.uplinkDown
 	s.mu.Unlock()
 	if reconnecting {
@@ -145,6 +146,9 @@ func (s *Session) HandleRegistrationLine(msg irc.Message) {
 		}
 		return
 	case "432", "433", "437":
+		// The Server buffer's module-only rows keep every one (the lite client's Server buffer
+		// shows the nick in use and the next nick tried, as the uplink said them).
+		s.keepServerRow(msg)
 		// Not relayed here unconditionally: whether a given nick error is
 		// the terminal one (ladder exhausted) or gets silently swallowed
 		// (ladder tries the next candidate) is a registration.Step-owned
@@ -177,9 +181,9 @@ func (s *Session) HandleRegistrationLine(msg irc.Message) {
 	if visible {
 		s.regBuffer = append(s.regBuffer, msg)
 	}
-	// The burst's numerics and an ERROR are the Server buffer's module-only rows (Rete A3131).
-	storeRow := (visible && isNumeric(msg.Command)) || msg.Command == "ERROR"
-	seq := s.lineSeq
+	// The burst's numerics, the server's notices before it (NOTICE AUTH :*** Looking up your
+	// hostname) and an ERROR are the Server buffer's module-only rows (Rete A3131).
+	storeRow := (visible && (isNumeric(msg.Command) || msg.Command == "NOTICE")) || msg.Command == "ERROR"
 	type regTarget struct {
 		d        Downlink
 		nickFrom string // non-empty: self-NICK nickFrom → msg.Params[0] before this 001
@@ -209,7 +213,7 @@ func (s *Session) HandleRegistrationLine(msg irc.Message) {
 	s.mu.Unlock()
 	s.busMu.Unlock()
 	if storeRow {
-		s.storeServerRow(msg, seq)
+		s.keepServerRow(msg)
 	}
 
 	if visible {
@@ -774,6 +778,7 @@ func (s *Session) HandleDisconnect(err error) {
 	s.isupport = irc.NewISUPPORT()
 	s.tracker = NewRequestTracker()
 	s.uplinkDown = true
+	s.uplinkLive = false
 	s.mu.Unlock()
 	s.busMu.Unlock()
 	s.recordState(wire.NetDisconnected, reason)
@@ -829,6 +834,26 @@ func (s *Session) HandleDisconnect(err error) {
 			Params:  []string{nickOrStar(nick), "Uplink connection failed: " + reason + ". Retrying..."},
 		}))
 	}
+}
+
+// HandleDialFailure is a dial of the uplink that failed before a connection existed (DNS, a
+// refused connect, a TLS handshake or certificate failure, a timeout): the keeper reports it
+// only as a failed DialResult, never as a NetworkEvent, so without this the session stayed
+// "connecting" and no client was told anything while the brain redialed in the background.
+// It is a failed connection attempt like any other: HandleDisconnect tells IRC clients
+// ("Uplink connection failed: ... Retrying..."), stores the Server buffer's State row with the
+// reason and tells the state hook. A failure that arrives once a newer connection has sent a
+// line (or registered) is a stale result for an attempt that connection superseded: ignored.
+func (s *Session) HandleDialFailure(err error) {
+	s.mu.RLock()
+	stale := s.registered || s.uplinkLive
+	s.mu.RUnlock()
+	if stale {
+		s.log.Debug("uplink dial failure ignored: a newer connection is up", "err", err)
+		return
+	}
+	s.log.Warn("uplink dial failed", "err", err)
+	s.HandleDisconnect(err)
 }
 
 func nickOrStar(nick string) string {

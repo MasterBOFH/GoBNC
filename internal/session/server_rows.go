@@ -14,10 +14,43 @@ import (
 // The Server buffer's module-only rows (Rete A3131). A lite client that was away while the
 // uplink dropped and came back resyncs the Server buffer from history, and found nothing there:
 // the registration burst is consumed by registration, and a drop or a reconnect left no line.
-// So the burst's numerics, the uplink's ERROR and a State row for each drop, connect and
-// registration are stored under store.ServerRowsTarget ("*"): module pages of the Server buffer
-// serve them, IRC clients never see them (they get the burst live, and their own ERROR), and
-// the unread scan counts none of them (it counts PRIVMSG and NOTICE only).
+// So every line before registration completes that the Server buffer shows (the server's
+// notices, the burst's numerics, nick errors the nick ladder answered, the uplink's ERROR) and a
+// State row for each drop, failed attempt, connect and registration are stored under
+// store.ServerRowsTarget ("*"): module pages of the Server buffer serve them, modules get the
+// lines live as lines of the Server buffer (keepServerRow), IRC clients never see the rows (they
+// get the registration lines live, and their own ERROR), and none of them is unread (the unread
+// scan counts PRIVMSG and NOTICE only, and history.activity no server-sourced notice in Server).
+
+// keepServerRow stores msg, a line the uplink sent before registration completed (a server
+// notice, a burst numeric, a nick error, its ERROR), in the Server buffer's module-only rows and
+// emits it to modules as a line of the Server buffer, carrying the row's id: a client following
+// the network sees the connection come up line by line, in the uplink's order and with each
+// line's own time, and a page of the Server buffer serves the same rows later. Before
+// registration nothing else emits a line (HandleRegistrationLine relays to IRC clients only).
+func (s *Session) keepServerRow(msg irc.Message) {
+	msg = ensureMessageID(ensureMessageTime(msg))
+	s.mu.RLock()
+	seq := s.lineSeq
+	s.mu.RUnlock()
+	id := s.storeServerRow(msg, seq)
+	s.busMu.Lock()
+	defer s.busMu.Unlock()
+	if !s.hasSinksLocked() {
+		return
+	}
+	ev := wire.LineEvent{
+		Network: s.Network.ID,
+		Kind:    lineKind(msg),
+		Raw:     msg.Wire(),
+		Source:  msg.Source,
+		Nick:    msg.Nick(),
+		Buffers: []wire.LineBuffer{{Name: wire.ServerBuffer, Key: wire.ServerBufferKey, ID: id}},
+	}
+	ev.MsgID, _ = msg.Tag("msgid")
+	ev.Time, _ = msg.Tag("time")
+	s.emitLineLocked(ev)
+}
 
 // stateRow is a stored State row's Text: the base protocol's State payload.
 type stateRow struct {
@@ -62,17 +95,20 @@ func (s *Session) storeServerRow(msg irc.Message, seq uint64) int64 {
 }
 
 // recordState stores the Server buffer's State row for a change to state (with message, the
-// reason, for a drop) and then tells the state hook. A drop is stored only after a connect or
-// registration was: a reconnect attempt that never got a line stores nothing, so every
-// "disconnected" row closes a "connected" one.
+// reason, for a drop or a failed attempt) and then tells the state hook. A drop is stored once
+// per outage: after a connect or registration row, or when this brain has stored no State row
+// for the network yet (a network that has never connected, its first dial failing: without that
+// row the Server buffer said nothing at all). Further failed attempts of the same outage store
+// nothing, so a server that stays unreachable does not fill the history with one row a retry.
 func (s *Session) recordState(state, message string) {
 	connected := state == wire.NetConnecting || state == wire.NetRegistered
 	registered := state == wire.NetRegistered
 	s.mu.Lock()
-	keep := s.hist != nil && s.Network.ID != 0 && (connected || s.stateRowUp)
+	keep := s.hist != nil && s.Network.ID != 0 && (connected || s.stateRowUp || s.stateRowState == "")
 	if keep {
 		s.stateRowUp = connected
 	}
+	s.stateMsgState, s.stateMsg = state, message
 	s.mu.Unlock()
 	if keep {
 		at := time.Now().UTC()
@@ -105,4 +141,16 @@ func (s *Session) StateRowTime(state string) string {
 		return ""
 	}
 	return s.stateRowTime
+}
+
+// StateMessage is the reason given with the network's latest change to state (why the uplink
+// went down or an attempt failed), or "" when there was none or the latest change was to
+// another state: the live state frame carries the same reason as the State row.
+func (s *Session) StateMessage(state string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.stateMsgState != state {
+		return ""
+	}
+	return s.stateMsg
 }
