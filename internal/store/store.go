@@ -172,6 +172,9 @@ func (s *Store) migrate() error {
 		// The id-ordered reads (the module API's history pages, a buffer's newest line) walk
 		// this one; without it SQLite sorts a buffer's whole history to answer each of them.
 		`CREATE INDEX IF NOT EXISTS idx_messages_target_id ON messages(network_id, target, id)`,
+		// A network's newest id (MaxMessageID, every module snapshot) is this one's last entry;
+		// without it SQLite reads every index entry of the network to find it.
+		`CREATE INDEX IF NOT EXISTS idx_messages_network_id ON messages(network_id, id)`,
 		`CREATE TABLE IF NOT EXISTS read_markers (
 			network_id INTEGER NOT NULL REFERENCES networks(id) ON DELETE CASCADE,
 			target TEXT NOT NULL,

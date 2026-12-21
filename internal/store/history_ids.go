@@ -3,14 +3,17 @@ package store
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"strings"
 	"time"
 )
 
-// MaxMessageID is the newest messages.id stored for networkID (0 when none).
+// MaxMessageID is the newest messages.id stored for networkID (0 when none). Every module
+// snapshot asks it, under the Session's bus lock: it reads the end of idx_messages_network_id
+// (sqlMaxMessageID), never the network's whole history.
 func (s *Store) MaxMessageID(ctx context.Context, networkID int64) (int64, error) {
 	var id sql.NullInt64
-	if err := s.db.QueryRowContext(ctx, `SELECT MAX(id) FROM messages WHERE network_id=?`, networkID).Scan(&id); err != nil {
+	if err := s.db.QueryRowContext(ctx, sqlMaxMessageID, networkID).Scan(&id); err != nil {
 		return 0, err
 	}
 	return id.Int64, nil
@@ -22,6 +25,9 @@ func (s *Store) HasTarget(ctx context.Context, networkID int64, target string) (
 	return s.exists(ctx, `SELECT 1 FROM messages WHERE network_id=? AND target=? LIMIT 1`, networkID, target)
 }
 
+// sqlMaxMessageID is MaxMessageID's query: the last entry of idx_messages_network_id.
+const sqlMaxMessageID = `SELECT MAX(id) FROM messages WHERE network_id=?`
+
 // IDAtOrBefore is the newest message id of (networkID, target) with time ≤ t (0 when none).
 // target "*" is the Server buffer (messagesOf), as in the Messages* reads.
 func (s *Store) IDAtOrBefore(ctx context.Context, networkID int64, target string, t time.Time) (int64, error) {
@@ -29,11 +35,20 @@ func (s *Store) IDAtOrBefore(ctx context.Context, networkID int64, target string
 	if err != nil {
 		return 0, err
 	}
-	var id sql.NullInt64
-	err = s.db.QueryRowContext(ctx, `SELECT MAX(id) FROM messages WHERE `+where+` AND time<=?`,
-		append(args, formatTime(t))...).Scan(&id)
-	return id.Int64, err
+	var id int64
+	err = s.db.QueryRowContext(ctx, fmt.Sprintf(sqlIDAtOrBefore, where), append(args, formatTime(t))...).Scan(&id)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	return id, err
 }
+
+// sqlIDAtOrBefore is IDAtOrBefore's query; %s is messagesOf's buffer filter. It walks the
+// buffer's ids down from the newest and stops at the first line at or before the time, so it
+// reads only the lines after it (a read marker's unread lines). MAX(id) over the same rows
+// read every line of the buffer up to the time, its whole history for a recent marker: one
+// read_markers.get per buffer made a lite bootstrap cost the size of the history store.
+const sqlIDAtOrBefore = `SELECT id FROM messages INDEXED BY idx_messages_target_id WHERE %s AND time<=? ORDER BY id DESC LIMIT 1`
 
 const idCols = `id, network_id, target, time, msgid, command, source, raw, text`
 
