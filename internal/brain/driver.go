@@ -10,6 +10,7 @@ package brain
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -1296,6 +1297,20 @@ func trySendLine(ch chan keeper.LineMsg, v keeper.LineMsg) {
 	case ch <- v:
 	default:
 	}
+}
+
+// DialFailure is the error a DialResult reports for a dial that failed (DNS, a refused connect,
+// a TLS handshake or certificate failure, a timeout), or nil when the dial succeeded or was only
+// redundant (keeper.ErrAlreadyConnected: the uplink is live, see Run). The keeper sends no
+// NetworkEvent for a dial that never connected: this result is the only report of it.
+func DialFailure(dr keeper.DialResultMsg) error {
+	if dr.OK || dr.Error == keeper.ErrAlreadyConnected.Error() {
+		return nil
+	}
+	if dr.Error == "" {
+		return errors.New("dial failed")
+	}
+	return errors.New(dr.Error)
 }
 
 func trySendDialResult(ch chan keeper.DialResultMsg, v keeper.DialResultMsg) {

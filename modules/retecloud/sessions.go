@@ -78,6 +78,11 @@ func (m *Module) onNetworkEvent(ev wire.NetworkEvent) {
 		"registered": ev.State == wire.NetRegistered,
 		"timestamp":  at,
 	}
+	// Why the uplink went down or the attempt failed, as its State row says: the client shows
+	// it in the Server buffer's disconnect line.
+	if ev.State == wire.NetDisconnected && ev.Message != "" {
+		data["message"] = ev.Message
+	}
 	m.broadcastFollowers(ev.Network, ServerMessage{Type: "state", SessionID: sid, Data: data})
 	m.sessionStateChanged(n, before)
 }

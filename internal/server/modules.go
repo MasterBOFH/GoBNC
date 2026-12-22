@@ -149,6 +149,7 @@ func (s *Server) notifyNetwork(n store.Network, sess *session.Session, change st
 		}
 		if change == wire.ChangeState {
 			ev.Time = sess.StateRowTime(ev.State) // the Server buffer's State row (Rete A3131)
+			ev.Message = sess.StateMessage(ev.State)
 		}
 	} else {
 		ev.Nick = s.stoppedNick(n)

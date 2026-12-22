@@ -107,14 +107,19 @@ type Session struct {
 	busSeq uint64               // guarded by busMu; seq of the last emitted line event
 	// stateHook is told the network state (wire.NetConnecting/NetRegistered/NetDisconnected)
 	// whenever it changes; see SetStateHook. uplinkDown is true from HandleDisconnect until
-	// the next uplink line.
+	// the next uplink line. uplinkLive is true from a connection's first line until
+	// HandleDisconnect: a dial failure that arrives while it is set is stale (HandleDialFailure).
 	stateHook  func(state string)
 	uplinkDown bool
+	uplinkLive bool
 	// The Server buffer's State rows (server_rows.go), guarded by mu: stateRowUp says the last
 	// row stored was a connect or registration, stateRowState / stateRowTime name the latest row.
+	// stateMsgState / stateMsg are the latest state change told to the state hook and its reason.
 	stateRowUp    bool
 	stateRowState string
 	stateRowTime  string
+	stateMsgState string
+	stateMsg      string
 
 	mu       sync.RWMutex
 	self     *User

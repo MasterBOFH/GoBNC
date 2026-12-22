@@ -251,6 +251,8 @@ func (tu *testUplink) demux(ctx context.Context) {
 			}
 			if dr.Network == tu.netID && dr.OK {
 				_ = tu.driver.StartRegistration(dr.Network)
+			} else if err := brain.DialFailure(dr); dr.Network == tu.netID && err != nil {
+				tu.sess.HandleDialFailure(err)
 			}
 		}
 	}

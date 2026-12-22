@@ -89,6 +89,12 @@ func (s *Server) runDemux(ctx context.Context) {
 				if err := s.driver.StartRegistration(dr.Network); err != nil {
 					s.log.Warn("StartRegistration", "network", dr.Network, "err", err)
 				}
+			} else if err := brain.DialFailure(dr); err != nil {
+				// The Driver has armed the redial; tell the session's clients why this
+				// attempt failed (it has no NetworkEvent of its own).
+				if sess := s.sessionByNetwork(dr.Network); sess != nil {
+					sess.HandleDialFailure(err)
+				}
 			}
 		}
 	}

@@ -184,7 +184,7 @@ func (e *testEnv) addNetwork(name string) int64 {
 		e.be.mu.Unlock()
 		if srv != nil {
 			srv.NetworkChanged(wire.NetworkEvent{Network: id, Name: name, State: state, Nick: sess.Nick(), Change: wire.ChangeState,
-				Time: sess.StateRowTime(state)})
+				Time: sess.StateRowTime(state), Message: sess.StateMessage(state)})
 		}
 	})
 	e.be.mu.Lock()
