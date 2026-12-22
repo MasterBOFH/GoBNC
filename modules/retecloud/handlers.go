@@ -210,6 +210,9 @@ func (m *Module) handleSend(c *wsConn, msg *ClientMessage) {
 	case errors.As(err, &we) && we.Code == wire.CodeNotReady, err != nil && !errors.As(err, &we):
 		c.send(errorFrame("send", msg.RequestID, "Bouncer is reloading"))
 		return
+	case errors.As(err, &we) && we.Code == wire.CodeNotConnected:
+		c.send(errorFrame("send", msg.RequestID, "Not connected to the IRC server"))
+		return
 	case err != nil:
 		c.send(errorFrame("send", msg.RequestID, "Failed to send command"))
 		return

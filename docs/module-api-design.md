@@ -182,7 +182,7 @@ Frames:
 - Event (brain → module): `{"event": "<name>", "data": {...}}`
 
 Error codes (exact strings): `hello_required`, `unsupported_api`, `not_granted`, `unknown_method`,
-`bad_params`, `not_found`, `not_ready`, `overflow`, `bad_frame`, `internal`.
+`bad_params`, `not_found`, `not_ready`, `not_connected`, `overflow`, `bad_frame`, `internal`.
 
 The first request must be `hello`; anything else gets `hello_required` and the connection closes.
 
@@ -302,7 +302,10 @@ for IRC clients, which the module API cannot name.
   when the module connection closes.
 - `send.line {"network","client","line","label"?}` → `{}` once handed to
   `Session.HandleClientMessage` as that virtual client (with `label` tag set when given). Before
-  ready or while the network is not registered → `not_ready`.
+  ready → `not_ready`. While the network is not registered, a line the bouncer answers itself
+  (`BNC`, `PING`, `CHATHISTORY`, `MARKREAD`, …: `session.IsUplinkBound` false) still goes through;
+  a line for the ircd → `not_connected` (an IRC client's is held until registration instead).
+  A stopped network (no Session) → `not_found`, `BNC` included.
 - `devices.touch {"client_id","name"?}` → `{"created": bool}`.
 - `devices.networks {"client_id"}` → `{"networks": [{"network","subscribed"}]}` (every network;
   missing rows = `false`). `devices.set_network {"client_id","network","subscribed"}` → `{}`.

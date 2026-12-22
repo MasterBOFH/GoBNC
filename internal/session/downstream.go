@@ -69,7 +69,7 @@ func (s *Session) HandleClientMessage(d Downlink, msg irc.Message) error {
 	// arrival order, for flushHeldAfterRegister. Enquiries keep their
 	// dedupe (holdUntilRegistered); everything else — PRIVMSG above all —
 	// is queued verbatim, every copy.
-	if !s.Registered() && isUplinkBound(cmd) {
+	if !s.Registered() && IsUplinkBound(cmd) {
 		if s.holdUntilRegistered(d, msg) {
 			return nil
 		}
@@ -221,13 +221,15 @@ func (s *Session) HandleClientMessage(d Downlink, msg irc.Message) error {
 	}
 }
 
-// isUplinkBound reports whether a client command is one HandleClientMessage
-// forwards to the uplink, as opposed to answering locally (PING/PONG, BNC,
-// CHATHISTORY, MARKREAD, QUIT, a passthrough AUTHENTICATE) — or NICK, which
-// is deliberately dropped while unregistered rather than held (it would
-// race the registration nick ladder; see its own case).
-func isUplinkBound(cmd string) bool {
-	switch cmd {
+// IsUplinkBound reports whether a client command (any case) is one
+// HandleClientMessage forwards to the uplink, as opposed to answering locally
+// (PING/PONG, BNC, CHATHISTORY, MARKREAD, QUIT, a passthrough AUTHENTICATE) —
+// or NICK, which is deliberately dropped while unregistered rather than held
+// (it would race the registration nick ladder; see its own case). A module's
+// send.line uses the same rule: false means the line needs no registered
+// uplink.
+func IsUplinkBound(cmd string) bool {
+	switch strings.ToUpper(cmd) {
 	case "PING", "PONG", "BNC", "AUTHENTICATE", "MARKREAD", "CHATHISTORY", "QUIT", "NICK", "CAP":
 		return false
 	}

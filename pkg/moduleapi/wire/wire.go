@@ -186,6 +186,7 @@ const (
 	CodeBadParams      = "bad_params"
 	CodeNotFound       = "not_found"
 	CodeNotReady       = "not_ready"
+	CodeNotConnected   = "not_connected" // the network runs but is not registered with its IRC server
 	CodeOverflow       = "overflow"
 	CodeBadFrame       = "bad_frame"
 	CodeInternal       = "internal"

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 
 	"github.com/MasterBOFH/GoBNC/internal/irc"
+	"github.com/MasterBOFH/GoBNC/internal/session"
 	"github.com/MasterBOFH/GoBNC/pkg/moduleapi/wire"
 )
 
@@ -24,9 +25,6 @@ func handleSendLine(ctx context.Context, c *Conn, params json.RawMessage) (any, 
 	if err != nil {
 		return nil, err
 	}
-	if !sess.Registered() {
-		return nil, wire.Errorf(wire.CodeNotReady, "network %d is not registered", p.Network)
-	}
 	vc := c.virtualClient(p.Network, p.Client)
 	if vc == nil {
 		return nil, wire.Errorf(wire.CodeNotFound, "no client %q on network %d (clients.attach first)", p.Client, p.Network)
@@ -34,6 +32,12 @@ func handleSendLine(ctx context.Context, c *Conn, params json.RawMessage) (any, 
 	msg, err := irc.Parse(p.Line)
 	if err != nil || msg.Command == "" {
 		return nil, wire.Errorf(wire.CodeBadParams, "unparsable line")
+	}
+	// A line the bouncer answers itself (BNC, …) goes through whatever the uplink's state; one
+	// for the ircd is refused while the network is not registered (an IRC client's is held
+	// until registration instead; a module is told so it can say so).
+	if !sess.Registered() && session.IsUplinkBound(msg.Command) {
+		return nil, wire.Errorf(wire.CodeNotConnected, "network %d is not registered", p.Network)
 	}
 	if p.Label != "" {
 		msg.Tags = msg.CopyTags()
